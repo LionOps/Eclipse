@@ -41,60 +41,82 @@ defmodule Eclipse.ConnectionHandler do
   # GenServer but we call it manually via proc_lib rather than through start_link.
   @impl GenServer
   def init({ref, transport, _opts}) do
-    {:ok, client_socket} = :ranch.handshake(ref)
+    # handshake can fail with {:error, :closed} on aborted connections (port scans, etc).
+    # controlling_process can fail if the socket closes between handshake and ownership transfer.
+    # Use with/else to handle both cleanly — exit(:normal) so Ranch does not log a protocol crash.
+    with {:ok, client_socket} <- :ranch.handshake(ref),
+         :ok <- transport.controlling_process(client_socket, self()) do
+      # Transfer socket ownership to this process so {:tcp, ...} messages
+      # arrive here rather than at the Ranch acceptor process.
+      transport.setopts(client_socket, active: :once)
 
-    # Transfer socket ownership to this process so {:tcp, ...} messages
-    # arrive here rather than at the Ranch acceptor process.
-    :ok = transport.controlling_process(client_socket, self())
-    :ok = transport.setopts(client_socket, active: :once)
+      mud_host = Application.fetch_env!(:eclipse, :mud_host)
+      mud_port = Application.fetch_env!(:eclipse, :mud_port)
 
-    mud_host = Application.fetch_env!(:eclipse, :mud_host)
-    mud_port = Application.fetch_env!(:eclipse, :mud_port)
+      case :gen_tcp.connect(
+             String.to_charlist(mud_host),
+             mud_port,
+             [:binary, {:packet, :raw}, {:active, :once}, {:nodelay, true}],
+             5_000
+           ) do
+        {:ok, server_socket} ->
+          Logger.info("Eclipse: client connected, proxying to #{mud_host}:#{mud_port}")
 
-    case :gen_tcp.connect(
-           String.to_charlist(mud_host),
-           mud_port,
-           [:binary, {:packet, :raw}, {:active, :once}, {:nodelay, true}],
-           5_000
-         ) do
-      {:ok, server_socket} ->
-        Logger.info("Eclipse: client connected, proxying to #{mud_host}:#{mud_port}")
+          state = %{
+            client_socket: client_socket,
+            server_socket: server_socket,
+            transport: transport
+          }
 
-        state = %{
-          client_socket: client_socket,
-          server_socket: server_socket,
-          transport: transport
-        }
+          # Enter the GenServer loop manually.
+          # Equivalent to GenServer.start_link returning {:ok, pid}.
+          :gen_server.enter_loop(__MODULE__, [], state)
 
-        # Enter the GenServer loop manually.
-        # Equivalent to GenServer.start_link returning {:ok, pid}.
-        :gen_server.enter_loop(__MODULE__, [], state)
+        {:error, reason} ->
+          Logger.warning(
+            "Eclipse: failed to connect to MUD server #{mud_host}:#{mud_port} — #{inspect(reason)}"
+          )
 
-      {:error, reason} ->
-        Logger.warning(
-          "Eclipse: failed to connect to MUD server #{mud_host}:#{mud_port} — #{inspect(reason)}"
-        )
-
-        transport.close(client_socket)
-        # Exit normally so Ranch does not treat this as a crash.
-        # The acceptor slot is freed and the listener is ready for the next client.
-        exit(:normal)
+          transport.close(client_socket)
+          # Exit normally so Ranch does not treat this as a crash.
+          # The acceptor slot is freed and the listener is ready for the next client.
+          exit(:normal)
+      end
+    else
+      # Handshake or controlling_process failed (e.g. port scan, aborted connection).
+      # Exit normally — Ranch does not log a protocol crash for exit(:normal).
+      {:error, _reason} -> exit(:normal)
     end
   end
 
   # Server → Client: data arriving from the MUD server
+  # @impl GenServer annotates the callback name, not individual clauses — all four
+  # handle_info/2 clauses below belong to the same GenServer callback.
   @impl GenServer
   def handle_info({:tcp, socket, data}, %{server_socket: socket} = state) do
-    state.transport.send(state.client_socket, data)
-    :inet.setopts(socket, active: :once)
-    {:noreply, state}
+    case state.transport.send(state.client_socket, data) do
+      :ok ->
+        # Server socket is plain gen_tcp (not Ranch-managed) — use :inet.setopts directly.
+        :inet.setopts(socket, active: :once)
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning("Eclipse: client send failed — #{inspect(reason)}, shutting down")
+        {:stop, reason, state}
+    end
   end
 
   # Client → Server: data arriving from the MUD client (e.g., Mudlet)
   def handle_info({:tcp, socket, data}, %{client_socket: socket} = state) do
-    :gen_tcp.send(state.server_socket, data)
-    state.transport.setopts(socket, active: :once)
-    {:noreply, state}
+    case :gen_tcp.send(state.server_socket, data) do
+      :ok ->
+        state.transport.setopts(socket, active: :once)
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning("Eclipse: server send failed — #{inspect(reason)}, shutting down")
+        {:stop, reason, state}
+    end
   end
 
   # Either socket closed — clean shutdown (D-03, D-06)

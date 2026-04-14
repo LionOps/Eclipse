@@ -106,12 +106,26 @@ defmodule Eclipse.ConnectionHandlerTest do
     assert Process.whereis(Eclipse.Supervisor) != nil
   end
 
-  test ":tcp_error is handled — handler stops cleanly and supervisor remains" do
-    # Review consensus: {:tcp_error, socket, reason} must not be an unhandled message.
-    # Verify the clause exists in the compiled module.
-    assert function_exported?(Eclipse.ConnectionHandler, :handle_info, 2)
+  test ":tcp_error stops the handler cleanly and supervisor remains", %{server_listen_socket: server_listen_socket} do
+    # Review consensus: {:tcp_error, socket, reason} must stop the handler, not silently
+    # accumulate the message in the mailbox. Inject a synthetic :tcp_error into a live
+    # handler process and assert it terminates.
+    proxy_port = get_proxy_port()
+    {:ok, client_socket} = :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+    {:ok, _server_conn_socket} = :gen_tcp.accept(server_listen_socket, 1_000)
 
-    # Supervisor still healthy — the handler behaviour is compile-verified above
+    # Enumerate Ranch connections to find the handler pid for this listener.
+    # :ranch.procs/2 returns a list of pids (not tuples).
+    [handler_pid] = :ranch.procs(Eclipse.Listener, :connections)
+    ref = Process.monitor(handler_pid)
+
+    # Send a synthetic :tcp_error — bypasses the real socket, exercises the clause directly.
+    send(handler_pid, {:tcp_error, client_socket, :etimedout})
+
+    # Handler must exit within a short timeout.
+    assert_receive {:DOWN, ^ref, :process, ^handler_pid, _reason}, 1_000
+
+    # Supervisor must still be running — handler exited without crashing the tree.
     assert Process.whereis(Eclipse.Supervisor) != nil
   end
 

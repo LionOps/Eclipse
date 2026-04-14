@@ -9,8 +9,9 @@ defmodule Eclipse.Listener do
   Security: listener binds to 127.0.0.1 only (local proxy — not exposed to network).
 
   max_connections: 1 — Eclipse is a single-user proxy (D-01: one client, one connection).
-  This is intentional. If you see connection refused on reconnect, it means the previous
-  connection's socket has not fully closed yet. Wait a moment and retry. This limit
+  This is intentional. If a second client connects while a session is active, Ranch will
+  accept the TCP handshake but queue the connection internally until the current session
+  ends. The second client will appear to stall (not get ECONNREFUSED). This limit
   prevents accidentally running multiple parallel sessions against the same MUD character,
   which can cause game-side issues (duplicate login, combat confusion, etc.).
 
