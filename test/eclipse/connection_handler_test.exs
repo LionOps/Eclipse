@@ -1,3 +1,11 @@
+defmodule Eclipse.ConnectionHandlerTest.FailTransport do
+  @behaviour Eclipse.Transport
+  def send(_socket, _data), do: {:error, :closed}
+  def setopts(_socket, _opts), do: :ok
+  def close(_socket), do: :ok
+  def controlling_process(_socket, _pid), do: :ok
+end
+
 defmodule Eclipse.ConnectionHandlerTest do
   use ExUnit.Case, async: false
 
@@ -32,15 +40,22 @@ defmodule Eclipse.ConnectionHandlerTest do
     # NET-01: Ranch listener is running (supervised by Eclipse.Supervisor)
     assert Process.whereis(Eclipse.Supervisor) != nil
     proxy_port = get_proxy_port()
-    {:ok, client_socket} = :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+    {:ok, client_socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
     assert is_port(client_socket)
     :gen_tcp.close(client_socket)
   end
 
-  test "handler connects to MUD server after client connects", %{server_listen_socket: server_listen_socket} do
+  test "handler connects to MUD server after client connects", %{
+    server_listen_socket: server_listen_socket
+  } do
     # NET-02, D-02: server connection is deferred until client connects
     proxy_port = get_proxy_port()
-    {:ok, client_socket} = :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+    {:ok, client_socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
 
     # Mock server should receive the connection
     {:ok, _server_socket} = :gen_tcp.accept(server_listen_socket, 1_000)
@@ -50,7 +65,10 @@ defmodule Eclipse.ConnectionHandlerTest do
 
   test "client disconnect triggers clean shutdown", %{server_listen_socket: server_listen_socket} do
     proxy_port = get_proxy_port()
-    {:ok, client_socket} = :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+    {:ok, client_socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
     {:ok, _server_socket} = :gen_tcp.accept(server_listen_socket, 1_000)
 
     :gen_tcp.close(client_socket)
@@ -64,7 +82,10 @@ defmodule Eclipse.ConnectionHandlerTest do
 
   test "server disconnect triggers clean shutdown", %{server_listen_socket: server_listen_socket} do
     proxy_port = get_proxy_port()
-    {:ok, client_socket} = :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+    {:ok, client_socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
     {:ok, server_conn_socket} = :gen_tcp.accept(server_listen_socket, 1_000)
 
     :gen_tcp.close(server_conn_socket)
@@ -106,17 +127,30 @@ defmodule Eclipse.ConnectionHandlerTest do
     assert Process.whereis(Eclipse.Supervisor) != nil
   end
 
-  test ":tcp_error stops the handler cleanly and supervisor remains", %{server_listen_socket: server_listen_socket} do
+  test ":tcp_error stops the handler cleanly and supervisor remains", %{
+    server_listen_socket: server_listen_socket
+  } do
     # Review consensus: {:tcp_error, socket, reason} must stop the handler, not silently
     # accumulate the message in the mailbox. Inject a synthetic :tcp_error into a live
     # handler process and assert it terminates.
     proxy_port = get_proxy_port()
-    {:ok, client_socket} = :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+    {:ok, client_socket} =
+      :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
     {:ok, _server_conn_socket} = :gen_tcp.accept(server_listen_socket, 1_000)
 
-    # Enumerate Ranch connections to find the handler pid for this listener.
-    # :ranch.procs/2 returns a list of pids (not tuples).
-    [handler_pid] = :ranch.procs(Eclipse.Listener, :connections)
+    # Wait for Ranch to have exactly one connection (this test's).
+    # Previous tests may leave a connection draining asynchronously; retry until settled.
+    handler_pid =
+      Enum.find_value(1..20, fn _ ->
+        case :ranch.procs(Eclipse.Listener, :connections) do
+          [pid] -> pid
+          _ -> Process.sleep(50) && nil
+        end
+      end)
+
+    assert is_pid(handler_pid), "expected exactly one Ranch connection, got stale entries"
     ref = Process.monitor(handler_pid)
 
     # Send a synthetic :tcp_error — bypasses the real socket, exercises the clause directly.
@@ -127,6 +161,50 @@ defmodule Eclipse.ConnectionHandlerTest do
 
     # Supervisor must still be running — handler exited without crashing the tree.
     assert Process.whereis(Eclipse.Supervisor) != nil
+  end
+
+  test "server-to-client send failure stops handler" do
+    # Unit test: call handle_info/2 directly with a transport that always fails on send.
+    # Covers the {:error, reason} branch in the server→client forwarding path (lines 104-105).
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+    {:ok, port} = :inet.port(listener)
+    {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    {:ok, client_socket} = :gen_tcp.accept(listener, 1_000)
+    :gen_tcp.close(listener)
+
+    state = %{
+      client_socket: client_socket,
+      server_socket: server_socket,
+      transport: Eclipse.ConnectionHandlerTest.FailTransport
+    }
+
+    assert {:stop, :closed, ^state} =
+             Eclipse.ConnectionHandler.handle_info({:tcp, server_socket, "data"}, state)
+
+    :gen_tcp.close(server_socket)
+    :gen_tcp.close(client_socket)
+  end
+
+  test "client-to-server send failure stops handler" do
+    # Unit test: call handle_info/2 directly with a closed server socket so :gen_tcp.send fails.
+    # Covers the {:error, reason} branch in the client→server forwarding path (lines 117-118).
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+    {:ok, port} = :inet.port(listener)
+    {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+    {:ok, client_socket} = :gen_tcp.accept(listener, 1_000)
+    :gen_tcp.close(listener)
+    :gen_tcp.close(server_socket)
+
+    state = %{
+      client_socket: client_socket,
+      server_socket: server_socket,
+      transport: Eclipse.ConnectionHandlerTest.FailTransport
+    }
+
+    assert {:stop, :closed, ^state} =
+             Eclipse.ConnectionHandler.handle_info({:tcp, client_socket, "data"}, state)
+
+    :gen_tcp.close(client_socket)
   end
 
   defp get_proxy_port do

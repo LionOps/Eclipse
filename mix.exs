@@ -15,6 +15,10 @@ defmodule Eclipse.MixProject do
         # socket, which requires the full application stack.
         ignore_modules: [Eclipse.RanchTransport],
         threshold: 90
+      ],
+      dialyzer: [
+        plt_core_path: "priv/plts",
+        plt_file: {:no_warn, "priv/plts/project.plt"}
       ]
     ]
   end
@@ -29,7 +33,9 @@ defmodule Eclipse.MixProject do
   defp deps do
     [
       {:ranch, "~> 2.2"},
-      {:mox, "~> 1.2", only: :test}
+      {:mox, "~> 1.2", only: :test},
+      {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end
 end
