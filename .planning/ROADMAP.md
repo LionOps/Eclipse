@@ -40,6 +40,17 @@ Plans:
 - [x] 01-02-PLAN.md — Ranch listener, ConnectionHandler (bidirectional forwarding), full test suite
 - [x] 01-03-PLAN.md — Live end-to-end verification with Mudlet and Aetolia
 
+### Phase 01.1: Create CI to enforce tests and other quality checks (INSERTED)
+
+**Goal:** GitHub Actions CI pipeline that enforces four quality gates on every PR and push to main: test coverage (90%), formatter compliance, Credo linting, and Dialyzer type checking — with PLT caching so cold builds only happen once per Elixir/OTP version change
+**Requirements**: D-01, D-02, D-03, D-04, D-05, D-06, D-07
+**Depends on:** Phase 1
+**Plans:** 2/2 plans complete
+
+Plans:
+- [x] 01.1-01-PLAN.md — Add dialyxir + credo deps to mix.exs, configure PLT paths, generate and tune .credo.exs
+- [x] 01.1-02-PLAN.md — Create .github/workflows/ci.yml with three parallel jobs (test, quality, dialyzer)
+
 ### Phase 2: Telnet Protocol Layer
 **Goal**: The proxy understands telnet protocols -- it negotiates options, decompresses MCCP2 streams, parses GMCP messages, splits lines on boundaries, and handles ANSI codes
 **Depends on**: Phase 1
