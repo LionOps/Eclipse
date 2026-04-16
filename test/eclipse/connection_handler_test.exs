@@ -8,6 +8,7 @@ end
 
 defmodule Eclipse.ConnectionHandlerTest do
   use ExUnit.Case, async: false
+  import Mox
 
   @moduledoc """
   Tests for Eclipse.ConnectionHandler.
@@ -165,7 +166,7 @@ defmodule Eclipse.ConnectionHandlerTest do
 
   test "server-to-client send failure stops handler" do
     # Unit test: call handle_info/2 directly with a transport that always fails on send.
-    # Covers the {:error, reason} branch in the server→client forwarding path (lines 104-105).
+    # Covers the {:error, reason} branch in the server→client forwarding path.
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
     {:ok, port} = :inet.port(listener)
     {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
@@ -175,10 +176,13 @@ defmodule Eclipse.ConnectionHandlerTest do
     state = %{
       client_socket: client_socket,
       server_socket: server_socket,
-      transport: Eclipse.ConnectionHandlerTest.FailTransport
+      transport: Eclipse.ConnectionHandlerTest.FailTransport,
+      server_parser: %Eclipse.TelnetParser{},
+      client_parser: %Eclipse.TelnetParser{},
+      line_buffer: %Eclipse.LineBuffer{}
     }
 
-    assert {:stop, :closed, ^state} =
+    assert {:stop, :closed, _state} =
              Eclipse.ConnectionHandler.handle_info({:tcp, server_socket, "data"}, state)
 
     :gen_tcp.close(server_socket)
@@ -205,6 +209,242 @@ defmodule Eclipse.ConnectionHandlerTest do
              Eclipse.ConnectionHandler.handle_info({:tcp, client_socket, "data"}, state)
 
     :gen_tcp.close(client_socket)
+  end
+
+  describe "parser integration" do
+    setup do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, port} = :inet.port(listener)
+      {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+      {:ok, client_socket} = :gen_tcp.accept(listener, 1_000)
+      :gen_tcp.close(listener)
+
+      state = %{
+        client_socket: client_socket,
+        server_socket: server_socket,
+        transport: Eclipse.MockTransport,
+        server_parser: %Eclipse.TelnetParser{},
+        client_parser: %Eclipse.TelnetParser{},
+        line_buffer: %Eclipse.LineBuffer{}
+      }
+
+      on_exit(fn ->
+        :gen_tcp.close(server_socket)
+        :gen_tcp.close(client_socket)
+      end)
+
+      %{state: state}
+    end
+
+    test "server bytes containing plain text are forwarded to client socket", %{state: state} do
+      plain_text = "Hello from server\r\n"
+
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, ^plain_text ->
+        # Must be the CLIENT socket, not the server socket
+        assert socket == state.client_socket
+        :ok
+      end)
+
+      {:noreply, new_state} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, plain_text},
+          state
+        )
+
+      assert %Eclipse.TelnetParser{} = new_state.server_parser
+      assert %Eclipse.LineBuffer{} = new_state.line_buffer
+    end
+
+    test "server IAC GA is absorbed — no bytes forwarded, handler continues", %{state: state} do
+      # GA = <<255, 249>> — flushed as prompt, absorbed (not forwarded to client)
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, <<255, 249>>}, state)
+    end
+
+    test "server IAC EOR is absorbed — no bytes forwarded, handler continues", %{state: state} do
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, <<255, 239>>}, state)
+    end
+
+    test "server GMCP subneg is re-encoded and forwarded to client", %{state: state} do
+      payload = "Char.Vitals {}"
+      gmcp_data = <<255, 250, 0xC9>> <> payload <> <<255, 240>>
+      expected_client = <<255, 250, 0xC9>> <> payload <> <<255, 240>>
+
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, ^expected_client ->
+        assert socket == state.client_socket
+        :ok
+      end)
+
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, gmcp_data}, state)
+    end
+
+    test "malformed GMCP JSON is rescued and does not crash handler", %{state: state} do
+      # Payload with invalid JSON — rescue should log and return <<>>, no send
+      gmcp_data = <<255, 250, 0xC9>> <> "Char.Vitals {bad json" <> <<255, 240>>
+
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, gmcp_data}, state)
+    end
+
+    test "server IAC WONT results in no response", %{state: state} do
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 252, 0x01>>},
+          state
+        )
+    end
+
+    test "server IAC DONT results in no response", %{state: state} do
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 254, 0x01>>},
+          state
+        )
+    end
+
+    test "unrecognised IAC command is dropped silently", %{state: state} do
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, <<255, 241>>}, state)
+    end
+
+    test "server WILL MCCP2 causes DO MCCP2 to be sent to server socket", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 253, 0x56>> ->
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 251, 0x56>>},
+          state
+        )
+    end
+
+    test "server WILL EOR causes DO EOR to be sent to server socket", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 253, 0xEF>> ->
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 251, 0xEF>>},
+          state
+        )
+    end
+
+    test "server WILL unknown option causes DONT to be sent to server socket", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 254, 0x7F>> ->
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 251, 0x7F>>},
+          state
+        )
+    end
+
+    test "server DO TTYPE causes WILL TTYPE to be sent to server socket", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 251, 0x18>> ->
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 253, 0x18>>},
+          state
+        )
+    end
+
+    test "server DO NAWS causes WILL NAWS to be sent to server socket", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 251, 0x1F>> ->
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 253, 0x1F>>},
+          state
+        )
+    end
+
+    test "server DO unknown option causes WONT to be sent to server socket", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 252, 0x7F>> ->
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 253, 0x7F>>},
+          state
+        )
+    end
+
+    test "decompression bomb from server stops handler", %{state: state} do
+      # Activate MCCP2 first (no transport.send — server_bytes and client_bytes are empty)
+      {:noreply, mccp2_state} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, <<255, 250, 0x56, 255, 240>>},
+          state
+        )
+
+      assert mccp2_state.server_parser.zlib != nil
+
+      # Create > 1MB decompressible payload
+      bomb = :zlib.compress(:binary.copy(<<0x61>>, 1_100_000))
+
+      assert {:stop, :decompression_bomb, _} =
+               Eclipse.ConnectionHandler.handle_info(
+                 {:tcp, mccp2_state.server_socket, bomb},
+                 mccp2_state
+               )
+    end
+
+    test "terminate/2 closes open zlib context without raising", %{state: state} do
+      z = :zlib.open()
+      :zlib.inflateInit(z)
+      state_with_zlib = %{state | server_parser: %Eclipse.TelnetParser{zlib: z}}
+
+      Eclipse.MockTransport
+      |> expect(:close, fn _ -> :ok end)
+
+      assert :ok = Eclipse.ConnectionHandler.terminate(:normal, state_with_zlib)
+    end
+
+    test "server IAC WILL GMCP causes DO GMCP to be sent to server socket", %{state: state} do
+      # IAC WILL GMCP = <<255, 251, 201>>
+      will_gmcp = <<255, 251, 201>>
+      # Expected negotiation response: DO GMCP = <<255, 253, 201>>
+      expected_response = <<255, 253, 201>>
+
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, ^expected_response ->
+        # Negotiation response MUST go to the SERVER socket (D-01)
+        assert socket == state.server_socket
+        :ok
+      end)
+
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, will_gmcp},
+          state
+        )
+    end
   end
 
   defp get_proxy_port do

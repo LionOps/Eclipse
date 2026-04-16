@@ -55,11 +55,14 @@ defmodule Eclipse.ProxyIntegrationTest do
     assert received == data
   end
 
-  test "large binary payload forwarded without corruption", %{
+  test "large text payload forwarded without corruption", %{
     client_socket: client_socket,
     server_socket: server_socket
   } do
-    data = :crypto.strong_rand_bytes(65_536)
+    # Phase 2: proxy routes server bytes through TelnetParser. Random bytes containing
+    # 0xFF (IAC) are interpreted as telnet commands, not forwarded verbatim — this is
+    # correct behaviour. Use printable ASCII to verify large payloads pass through intact.
+    data = String.duplicate("abcdefghijklmnopqrstuvwxyz0123456789\r\n", 1_638)
     :gen_tcp.send(server_socket, data)
 
     received = recv_all(client_socket, byte_size(data))
@@ -74,7 +77,7 @@ defmodule Eclipse.ProxyIntegrationTest do
   end
 
   defp recv_all(socket, total_bytes), do: recv_all(socket, total_bytes, <<>>)
-  defp recv_all(_socket, 0, acc), do: acc
+  defp recv_all(_socket, remaining, acc) when remaining <= 0, do: acc
 
   defp recv_all(socket, remaining, acc) do
     {:ok, chunk} = :gen_tcp.recv(socket, 0, 2_000)

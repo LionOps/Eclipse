@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Pre-push quality gate — mirrors CI checks (format + credo + tests).
+# Install once: git config core.hooksPath .githooks
+
+set -e
+
+echo "==> mix format --check-formatted"
+mix format --check-formatted
+
+echo "==> mix credo --strict"
+mix credo --strict
+
+echo "==> mix test"
+mix test

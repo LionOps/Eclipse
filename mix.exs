@@ -33,6 +33,8 @@ defmodule Eclipse.MixProject do
   defp deps do
     [
       {:ranch, "~> 2.2"},
+      {:jason, "~> 1.4"},
+      {:stream_data, "~> 1.3", only: [:test, :dev]},
       {:mox, "~> 1.2", only: :test},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
