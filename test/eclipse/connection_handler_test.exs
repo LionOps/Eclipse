@@ -256,13 +256,24 @@ defmodule Eclipse.ConnectionHandlerTest do
       assert %Eclipse.LineBuffer{} = new_state.line_buffer
     end
 
-    test "server IAC GA is absorbed — no bytes forwarded, handler continues", %{state: state} do
-      # GA = <<255, 249>> — flushed as prompt, absorbed (not forwarded to client)
+    test "server IAC GA is forwarded to client", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 249>> ->
+        assert socket == state.client_socket
+        :ok
+      end)
+
       {:noreply, _new_state} =
         Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, <<255, 249>>}, state)
     end
 
-    test "server IAC EOR is absorbed — no bytes forwarded, handler continues", %{state: state} do
+    test "server IAC EOR is forwarded to client", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 239>> ->
+        assert socket == state.client_socket
+        :ok
+      end)
+
       {:noreply, _new_state} =
         Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, <<255, 239>>}, state)
     end
@@ -290,7 +301,13 @@ defmodule Eclipse.ConnectionHandlerTest do
         Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, gmcp_data}, state)
     end
 
-    test "server IAC WONT results in no response", %{state: state} do
+    test "server IAC WONT is forwarded to client", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 252, 0x01>> ->
+        assert socket == state.client_socket
+        :ok
+      end)
+
       {:noreply, _new_state} =
         Eclipse.ConnectionHandler.handle_info(
           {:tcp, state.server_socket, <<255, 252, 0x01>>},
@@ -298,7 +315,13 @@ defmodule Eclipse.ConnectionHandlerTest do
         )
     end
 
-    test "server IAC DONT results in no response", %{state: state} do
+    test "server IAC DONT is forwarded to client", %{state: state} do
+      Eclipse.MockTransport
+      |> expect(:send, fn socket, <<255, 254, 0x01>> ->
+        assert socket == state.client_socket
+        :ok
+      end)
+
       {:noreply, _new_state} =
         Eclipse.ConnectionHandler.handle_info(
           {:tcp, state.server_socket, <<255, 254, 0x01>>},
@@ -325,10 +348,10 @@ defmodule Eclipse.ConnectionHandlerTest do
         )
     end
 
-    test "server WILL EOR causes DO EOR to be sent to server socket", %{state: state} do
+    test "server WILL EOR is forwarded to client", %{state: state} do
       Eclipse.MockTransport
-      |> expect(:send, fn socket, <<255, 253, 0xEF>> ->
-        assert socket == state.server_socket
+      |> expect(:send, fn socket, <<255, 251, 0xEF>> ->
+        assert socket == state.client_socket
         :ok
       end)
 
@@ -339,10 +362,10 @@ defmodule Eclipse.ConnectionHandlerTest do
         )
     end
 
-    test "server WILL unknown option causes DONT to be sent to server socket", %{state: state} do
+    test "server WILL unknown option is forwarded to client", %{state: state} do
       Eclipse.MockTransport
-      |> expect(:send, fn socket, <<255, 254, 0x7F>> ->
-        assert socket == state.server_socket
+      |> expect(:send, fn socket, <<255, 251, 0x7F>> ->
+        assert socket == state.client_socket
         :ok
       end)
 
@@ -353,10 +376,10 @@ defmodule Eclipse.ConnectionHandlerTest do
         )
     end
 
-    test "server DO TTYPE causes WILL TTYPE to be sent to server socket", %{state: state} do
+    test "server DO TTYPE is forwarded to client", %{state: state} do
       Eclipse.MockTransport
-      |> expect(:send, fn socket, <<255, 251, 0x18>> ->
-        assert socket == state.server_socket
+      |> expect(:send, fn socket, <<255, 253, 0x18>> ->
+        assert socket == state.client_socket
         :ok
       end)
 
@@ -367,10 +390,10 @@ defmodule Eclipse.ConnectionHandlerTest do
         )
     end
 
-    test "server DO NAWS causes WILL NAWS to be sent to server socket", %{state: state} do
+    test "server DO NAWS is forwarded to client", %{state: state} do
       Eclipse.MockTransport
-      |> expect(:send, fn socket, <<255, 251, 0x1F>> ->
-        assert socket == state.server_socket
+      |> expect(:send, fn socket, <<255, 253, 0x1F>> ->
+        assert socket == state.client_socket
         :ok
       end)
 
@@ -381,10 +404,10 @@ defmodule Eclipse.ConnectionHandlerTest do
         )
     end
 
-    test "server DO unknown option causes WONT to be sent to server socket", %{state: state} do
+    test "server DO unknown option is forwarded to client", %{state: state} do
       Eclipse.MockTransport
-      |> expect(:send, fn socket, <<255, 252, 0x7F>> ->
-        assert socket == state.server_socket
+      |> expect(:send, fn socket, <<255, 253, 0x7F>> ->
+        assert socket == state.client_socket
         :ok
       end)
 
@@ -426,22 +449,16 @@ defmodule Eclipse.ConnectionHandlerTest do
       assert :ok = Eclipse.ConnectionHandler.terminate(:normal, state_with_zlib)
     end
 
-    test "server IAC WILL GMCP causes DO GMCP to be sent to server socket", %{state: state} do
-      # IAC WILL GMCP = <<255, 251, 201>>
-      will_gmcp = <<255, 251, 201>>
-      # Expected negotiation response: DO GMCP = <<255, 253, 201>>
-      expected_response = <<255, 253, 201>>
-
+    test "server IAC WILL GMCP is forwarded to client", %{state: state} do
       Eclipse.MockTransport
-      |> expect(:send, fn socket, ^expected_response ->
-        # Negotiation response MUST go to the SERVER socket (D-01)
-        assert socket == state.server_socket
+      |> expect(:send, fn socket, <<255, 251, 201>> ->
+        assert socket == state.client_socket
         :ok
       end)
 
       {:noreply, _new_state} =
         Eclipse.ConnectionHandler.handle_info(
-          {:tcp, state.server_socket, will_gmcp},
+          {:tcp, state.server_socket, <<255, 251, 201>>},
           state
         )
     end

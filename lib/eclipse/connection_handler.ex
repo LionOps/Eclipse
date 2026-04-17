@@ -103,8 +103,9 @@ defmodule Eclipse.ConnectionHandler do
   # Server → Client: data arriving from the MUD server.
   # Routes bytes through TelnetParser.feed/2, dispatches events via process_server_events/2.
   # process_server_events/2 returns a 4-tuple: {lb, units, server_bytes, client_bytes}.
-  # server_bytes (negotiation responses) → server_socket.
-  # client_bytes (text + GMCP re-encoded) → client_socket.
+  # server_bytes: only MCCP2 DO response — proxy intercepts compression, everything else
+  #               is handled transparently by the client negotiating directly with the server.
+  # client_bytes: all server data re-encoded verbatim, minus MCCP2 signals.
   # @impl GenServer annotates the callback name, not individual clauses — all four
   # handle_info/2 clauses below belong to the same GenServer callback.
   @impl GenServer
@@ -199,14 +200,14 @@ defmodule Eclipse.ConnectionHandler do
   # Process events emitted by TelnetParser.feed/2 for the server direction.
   # Returns {new_line_buffer, [%DataUnit{}], server_bytes, client_bytes}.
   #
-  # server_bytes: telnet negotiation responses (DO/DONT/WILL/WONT) — must go to server_socket.
-  # client_bytes: re-encoded text and GMCP subneg data — must go to client_socket.
+  # Transparent proxy design: all server data is forwarded to the client verbatim.
+  # The client handles its own telnet negotiation — the proxy has no opinion.
   #
-  # Mixing these into one binary and sending to the client socket is a protocol error:
-  # the server would never receive DO GMCP and would not enable GMCP or MCCP2 (D-01).
+  # The only exception is MCCP2: the proxy intercepts compression at the TCP layer.
+  # WILL MCCP2 and SB MCCP2 SE must never reach the client — it would try to decompress
+  # an already-decompressed stream. The proxy responds DO MCCP2 to the server itself.
+  # server_bytes only ever contains the MCCP2 DO response for this reason.
   defp process_server_events(events, state) do
-    # Accumulate unit lists in reverse with [new_units | units_acc] to avoid O(n²)
-    # list appends inside the reduce. Flatten and reverse once after the reduce.
     {final_lb, units_acc, server_bytes, client_bytes} =
       Enum.reduce(
         events,
@@ -219,23 +220,40 @@ defmodule Eclipse.ConnectionHandler do
 
             {:command, :ga, nil} ->
               {new_lb, prompt_units} = Eclipse.LineBuffer.flush_as_prompt(lb)
-
-              # GA is absorbed by the proxy — not forwarded to client (proxy absorbs prompt signals)
-              {new_lb, [prompt_units | units_acc], server_bytes, client_bytes}
+              {new_lb, [prompt_units | units_acc], server_bytes, client_bytes <> <<@iac, @ga>>}
 
             {:command, :eor, nil} ->
               {new_lb, prompt_units} = Eclipse.LineBuffer.flush_as_prompt(lb)
-              # EOR is absorbed by the proxy — not forwarded to client
-              {new_lb, [prompt_units | units_acc], server_bytes, client_bytes}
+              {new_lb, [prompt_units | units_acc], server_bytes, client_bytes <> <<@iac, @eor>>}
+
+            {:command, :will, @mccp2} ->
+              # MCCP2 exception: proxy intercepts compression. Respond DO to server,
+              # do NOT forward — client must not see compression negotiation.
+              {lb, units_acc, server_bytes <> <<@iac, @cmd_do, @mccp2>>, client_bytes}
+
+            {:command, :will, opt} ->
+              {lb, units_acc, server_bytes, client_bytes <> <<@iac, @will, opt>>}
+
+            {:command, :do, opt} ->
+              {lb, units_acc, server_bytes, client_bytes <> <<@iac, @cmd_do, opt>>}
+
+            {:command, :wont, opt} ->
+              {lb, units_acc, server_bytes, client_bytes <> <<@iac, @wont, opt>>}
+
+            {:command, :dont, opt} ->
+              {lb, units_acc, server_bytes, client_bytes <> <<@iac, @cmd_dont, opt>>}
+
+            {:command, _cmd, _opt} ->
+              # Unknown command — cannot re-encode without the original byte value; drop.
+              {lb, units_acc, server_bytes, client_bytes}
 
             {:subneg, @gmcp, payload} ->
-              # T-02-04-02: Rescue Jason.DecodeError — a malformed GMCP payload must not
-              # crash ConnectionHandler. Log it and skip forwarding this message.
+              # Decode for proxy use (logging, future plugin dispatch).
+              # T-02-04-02: malformed JSON must not crash; log and skip forwarding.
               gmcp_client_bytes =
                 try do
                   msg = Eclipse.GmcpParser.parse(payload)
                   Logger.debug("GMCP: #{inspect(msg)}")
-                  # Re-encode for client: IAC SB GMCP <payload> IAC SE
                   <<@iac, @sb, @gmcp>> <> payload <> <<@iac, @se>>
                 rescue
                   e in Jason.DecodeError ->
@@ -248,59 +266,18 @@ defmodule Eclipse.ConnectionHandler do
 
               {lb, units_acc, server_bytes, client_bytes <> gmcp_client_bytes}
 
-            {:command, :will, opt} ->
-              # Server announces a capability — respond with DO (accept) or DONT (refuse).
-              # Response goes to SERVER socket (D-01: independent negotiation).
-              response = negotiate_server_will(opt)
-              {lb, units_acc, server_bytes <> response, client_bytes}
-
-            {:command, :do, opt} ->
-              # Server requests the proxy to enable a capability — respond WILL or WONT.
-              # Response goes to SERVER socket (D-01).
-              response = negotiate_server_do(opt)
-              {lb, units_acc, server_bytes <> response, client_bytes}
-
-            {:command, :wont, _opt} ->
-              # Server declining — no response needed
+            {:subneg, @mccp2, _payload} ->
+              # Should not reach here — TelnetParser activates decompression inline.
+              # Drop: client must not see MCCP2 signals.
               {lb, units_acc, server_bytes, client_bytes}
 
-            {:command, :dont, _opt} ->
-              # Server telling us to stop — no response needed
-              {lb, units_acc, server_bytes, client_bytes}
-
-            {:command, _cmd, _opt} ->
-              # Other unrecognised commands — drop silently
-              {lb, units_acc, server_bytes, client_bytes}
+            {:subneg, opt, payload} ->
+              encoded = <<@iac, @sb, opt>> <> payload <> <<@iac, @se>>
+              {lb, units_acc, server_bytes, client_bytes <> encoded}
           end
         end
       )
 
     {final_lb, Enum.concat(Enum.reverse(units_acc)), server_bytes, client_bytes}
   end
-
-  # Respond to server WILL <opt>: send DO for supported options, DONT for unknown.
-  # Supported server options (proxy will agree to):
-  #   GMCP  (0xC9 = 201) — structured data channel
-  #   MCCP2 (0x56 = 86)  — compression (TelnetParser activates decompression in-band)
-  #   EOR   (0xEF = 239) — prompt detection signal
-  # DO GMCP
-  defp negotiate_server_will(@gmcp), do: <<@iac, @cmd_do, @gmcp>>
-  # DO MCCP2
-  defp negotiate_server_will(@mccp2), do: <<@iac, @cmd_do, @mccp2>>
-  # DO EOR
-  defp negotiate_server_will(@eor), do: <<@iac, @cmd_do, @eor>>
-  # DONT <opt>
-  defp negotiate_server_will(opt) when is_integer(opt) and opt in 0..255,
-    do: <<@iac, @cmd_dont, opt>>
-
-  # Respond to server DO <opt>: send WILL for options we advertise, WONT for others.
-  # Options the proxy will advertise to the server:
-  #   TTYPE (0x18 = 24) — terminal type (server may request this)
-  #   NAWS  (0x1F = 31) — window size (server may request this)
-  # WILL TTYPE
-  defp negotiate_server_do(@ttype), do: <<@iac, @will, @ttype>>
-  # WILL NAWS
-  defp negotiate_server_do(@naws), do: <<@iac, @will, @naws>>
-  # WONT <opt>
-  defp negotiate_server_do(opt) when is_integer(opt) and opt in 0..255, do: <<@iac, @wont, opt>>
 end

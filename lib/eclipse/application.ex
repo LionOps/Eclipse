@@ -4,6 +4,7 @@ defmodule Eclipse.Application do
   Starts the Ranch TCP listener and the supervision tree.
   """
   use Application
+  require Logger
 
   @impl true
   def start(_type, _args) do
@@ -15,8 +16,17 @@ defmodule Eclipse.Application do
 
       node_name ->
         cookie = Application.get_env(:eclipse, :node_cookie, :eclipse_dev)
-        Node.start(node_name, :longnames)
-        Node.set_cookie(cookie)
+
+        case Node.start(node_name, :longnames) do
+          {:ok, _} ->
+            Node.set_cookie(cookie)
+
+          {:error, reason} ->
+            Logger.warning(
+              "Eclipse: could not start distributed node (#{inspect(reason)}) — " <>
+                "IEx remote shell unavailable. Is epmd running?"
+            )
+        end
     end
 
     listen_port = Application.fetch_env!(:eclipse, :listen_port)

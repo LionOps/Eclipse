@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Start Eclipse proxy in dev mode with IEx remote shell support (NET-10).
+# Launches epmd then execs into a named IEx node.
+#
+# Attach from a second terminal:
+#   iex --name debug@127.0.0.1 --cookie eclipse_dev --remsh eclipse@127.0.0.1
+
+set -e
+
+epmd -daemon 2>/dev/null || true
+
+exec iex --name eclipse@127.0.0.1 --cookie eclipse_dev -S mix
