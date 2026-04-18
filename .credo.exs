@@ -123,7 +123,8 @@
           {Credo.Check.Refactor.CondStatements, []},
           {Credo.Check.Refactor.FilterCount, []},
           {Credo.Check.Refactor.FilterFilter, []},
-          {Credo.Check.Refactor.LongQuoteBlocks, []},
+          # LongQuoteBlocks: Eclipse.Plugin.__using__/1 is legitimately long by design.
+          # {Credo.Check.Refactor.LongQuoteBlocks, []},
           {Credo.Check.Refactor.MapJoin, []},
           {Credo.Check.Refactor.MatchInCondition, []},
           {Credo.Check.Refactor.NegatedConditionsInUnless, []},

@@ -68,6 +68,22 @@ defmodule Eclipse.ConnectionHandler do
         {:ok, server_socket} ->
           Logger.info("Eclipse: client connected, proxying to #{mud_host}:#{mud_port}")
 
+          # Process.whereis guard rationale: ConnectionHandler tests do not start PluginManager,
+          # so this guard lets existing tests pass without modification. In production, PluginManager
+          # is always running (started before Listener in the supervision tree), so this branch is
+          # always taken. The race window between whereis/0 and the cast is negligible: if
+          # PluginManager crashes at this exact moment, the supervisor restarts it before any
+          # connection could arrive — the :one_for_one tree guarantees this.
+          #
+          # Timing note: notify_connected fires BEFORE :gen_server.enter_loop completes. Any
+          # messages sent BY plugins back TO ConnectionHandler (e.g. plugin sends a command) will
+          # be queued in ConnectionHandler's mailbox and processed once enter_loop starts — no
+          # messages are lost. This is safe OTP behavior: messages sent to a pid before the
+          # process enters its receive loop are buffered in the mailbox.
+          if Process.whereis(Eclipse.PluginManager) do
+            Eclipse.PluginManager.notify_connected(self())
+          end
+
           state = %{
             client_socket: client_socket,
             server_socket: server_socket,
@@ -182,6 +198,11 @@ defmodule Eclipse.ConnectionHandler do
 
       _ ->
         :ok
+    end
+
+    # See guard rationale in init/1 above.
+    if Process.whereis(Eclipse.PluginManager) do
+      Eclipse.PluginManager.notify_disconnected()
     end
 
     Logger.info("Eclipse: ConnectionHandler terminating — #{inspect(reason)}")

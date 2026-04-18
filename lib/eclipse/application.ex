@@ -17,7 +17,7 @@ defmodule Eclipse.Application do
       node_name ->
         cookie = Application.get_env(:eclipse, :node_cookie, :eclipse_dev)
 
-        case Node.start(node_name, :longnames) do
+        case Node.start(node_name, name_domain: :longnames) do
           {:ok, _} ->
             Node.set_cookie(cookie)
 
@@ -32,6 +32,9 @@ defmodule Eclipse.Application do
     listen_port = Application.fetch_env!(:eclipse, :listen_port)
 
     children = [
+      Eclipse.PluginRegistry.child_spec([]),
+      Eclipse.PluginSupervisor,
+      Eclipse.PluginManager,
       Eclipse.Listener.child_spec(port: listen_port)
     ]
 

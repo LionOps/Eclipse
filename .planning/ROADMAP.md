@@ -77,12 +77,12 @@ Plans:
   2. A deliberately crashing plugin restarts automatically without affecting the proxy connection or other running plugins
   3. Plugins can be stopped and unloaded cleanly at runtime (state cleanup, resource release)
   4. Plugins that declare dependencies are loaded after their dependencies, and fail to load if dependencies are missing
-**Plans**: TBD
+**Plans**: 3 plans
 
 Plans:
-- [ ] 03-01: TBD
-- [ ] 03-02: TBD
-- [ ] 03-03: TBD
+- [x] 03-01-PLAN.md — Eclipse.Plugin behaviour + macro, PluginRegistry, PluginSupervisor, test fixtures (PLG-11, PLG-01, PLG-02)
+- [x] 03-02-PLAN.md — Eclipse.PluginManager lifecycle API + dependency ordering via :digraph (PLG-01, PLG-02, PLG-03, PLG-10)
+- [x] 03-03-PLAN.md — Application wiring, ConnectionHandler lifecycle notifications, end-to-end tests (all PLG requirements)
 
 ### Phase 4: Configuration & Profiles
 **Goal**: Users can create per-character profiles that specify server, plugins, and settings -- plugins have persistent configuration and can share state through ETS

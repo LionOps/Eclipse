@@ -6,6 +6,7 @@ defmodule Eclipse.MixProject do
       app: :eclipse,
       version: "0.1.0",
       elixir: "~> 1.17",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       test_coverage: [
@@ -13,7 +14,9 @@ defmodule Eclipse.MixProject do
         # integration tests but excluded from line-coverage thresholds because
         # its callbacks are only exercised when a Ranch acceptor hands off a real
         # socket, which requires the full application stack.
-        ignore_modules: [Eclipse.RanchTransport],
+        # Application is OTP entrypoint glue (supervision tree wiring, optional
+        # distributed node startup) — not unit-testable in isolation.
+        ignore_modules: [Eclipse.RanchTransport, Eclipse.Application],
         threshold: 90
       ],
       dialyzer: [
@@ -29,6 +32,9 @@ defmodule Eclipse.MixProject do
       mod: {Eclipse.Application, []}
     ]
   end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [

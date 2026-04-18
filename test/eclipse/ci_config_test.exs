@@ -21,12 +21,12 @@ defmodule Eclipse.CiConfigTest do
       assert count == 3, "expected 3 occurrences of erlef/setup-beam@v1, got #{count}"
     end
 
-    test "pins Elixir 1.17 (D-07)" do
-      assert String.contains?(@ci_yml, "elixir-version: '1.17'")
+    test "pins Elixir 1.19 (D-07)" do
+      assert String.contains?(@ci_yml, "elixir-version: '1.19'")
     end
 
-    test "pins OTP 27 (D-07)" do
-      assert String.contains?(@ci_yml, "otp-version: '27'")
+    test "pins OTP 28 (D-07)" do
+      assert String.contains?(@ci_yml, "otp-version: '28'")
     end
 
     test "test job runs mix test --cover (D-04)" do
