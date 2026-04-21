@@ -54,8 +54,8 @@ defmodule Eclipse.Plugin do
   Initialize plugin state. Returns `{:ok, state}` or `{:stop, reason}`.
 
   Plugin authors override `eclipse_init/1` (not GenServer's `init/1`).
-  The framework's injected `init/1` calls `eclipse_init/1` then schedules
-  Registry registration via `handle_continue`.
+  The framework's injected `init/1` calls `eclipse_init/1` then registers
+  the plugin in `Eclipse.PluginRegistry` before returning.
   """
   @callback eclipse_init(opts :: keyword()) :: {:ok, state :: map()} | {:stop, reason :: term()}
   @callback start_link(opts :: keyword()) :: GenServer.on_start()
@@ -182,14 +182,15 @@ defmodule Eclipse.Plugin do
         # Do NOT pass a :name option here. :via with {:via, Registry, ...} requires a
         # :unique registry, but Eclipse.PluginRegistry uses :duplicate keys (for
         # crash-restart safety — RESEARCH.md Pitfall 2). Registration is done
-        # explicitly in handle_continue(:__eclipse_register__) after init/1 completes.
+        # explicitly in init/1 via Registry.register.
         GenServer.start_link(__MODULE__, opts)
       end
 
       # ------------------------------------------------------------------
       # Framework GenServer.init/1 — NOT overridable.
-      # Calls eclipse_init/1 (which IS overridable) then schedules Registry
-      # registration via handle_continue so it runs after init/1 returns.
+      # Calls eclipse_init/1 (which IS overridable) then registers in Registry
+      # synchronously before returning so callers see registration immediately.
+      # Guard skips registration in unit tests that run without the Registry.
       # ------------------------------------------------------------------
 
       @spec __eclipse_call_init__(keyword()) :: {:ok, map()} | {:stop, term()}
@@ -200,7 +201,12 @@ defmodule Eclipse.Plugin do
         case __eclipse_call_init__(opts) do
           {:ok, state} ->
             state = Map.update(state, :__eclipse__, %{opts: opts}, &Map.put(&1, :opts, opts))
-            {:ok, state, {:continue, :__eclipse_register__}}
+
+            if Process.whereis(Eclipse.PluginRegistry) do
+              Registry.register(Eclipse.PluginRegistry, __MODULE__, __MODULE__)
+            end
+
+            {:ok, state}
 
           {:stop, reason} ->
             {:stop, reason}
@@ -218,21 +224,6 @@ defmodule Eclipse.Plugin do
       def eclipse_init(_opts) do
         meta = %{name: @eclipse_name, deps: @eclipse_deps}
         {:ok, %{__eclipse__: meta}}
-      end
-
-      # ------------------------------------------------------------------
-      # Non-overridable framework handle_continue — registers in Registry.
-      # Always runs after init/1 (both default and plugin-overridden).
-      # Guard allows direct eclipse_init/1 calls in unit tests without Registry.
-      # ------------------------------------------------------------------
-
-      @impl GenServer
-      def handle_continue(:__eclipse_register__, state) do
-        if Process.whereis(Eclipse.PluginRegistry) do
-          Registry.register(Eclipse.PluginRegistry, __MODULE__, __MODULE__)
-        end
-
-        {:noreply, state}
       end
 
       # ------------------------------------------------------------------
@@ -342,8 +333,8 @@ defmodule Eclipse.Plugin do
 
       # ------------------------------------------------------------------
       # defoverridable — plugin-overridable functions.
-      # NOTE: GenServer.init/1 and handle_continue/2 are NOT listed here —
-      # they are framework internals. Plugins override eclipse_init/1 instead.
+      # NOTE: GenServer.init/1 is NOT listed here — it is a framework internal.
+      # Plugins override eclipse_init/1 instead.
       # handle_info/2 is intentionally NOT overridable — plugins override
       # handle_custom_message/2 instead to prevent accidental shadowing of
       # framework lifecycle messages (:__eclipse_connected__, etc.).
