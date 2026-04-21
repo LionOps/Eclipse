@@ -37,6 +37,14 @@ defmodule Eclipse.PluginSupervisorTest do
       assert Process.alive?(pid)
     end
 
+    test "start_plugin/1 uses empty opts by default" do
+      assert {:ok, pid} = Eclipse.PluginSupervisor.start_plugin(Eclipse.TestPlugin.A)
+      assert Process.alive?(pid)
+      # Terminate by pid directly — avoids leaving a stale Registry entry that
+      # could interfere with subsequent tests that use stop_plugin/1 (Registry-based).
+      DynamicSupervisor.terminate_child(Eclipse.PluginSupervisor, pid)
+    end
+
     test "started plugin registers in Eclipse.PluginRegistry" do
       {:ok, _pid} = Eclipse.PluginSupervisor.start_plugin(Eclipse.TestPlugin.A, [])
       entries = Registry.lookup(Eclipse.PluginRegistry, Eclipse.TestPlugin.A)

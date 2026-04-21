@@ -13,9 +13,22 @@ defmodule Eclipse.PluginManagerTest do
       Eclipse.PluginManager.unload(module)
     end
 
+    # Force-stop any remaining registered processes (e.g. started outside PluginManager
+    # by plugin_supervisor_test.exs). DynamicSupervisor.terminate_child handles processes
+    # under the supervisor; GenServer.stop handles orphaned processes.
+    Eclipse.PluginRegistry
+    |> Registry.select([{{:_, :"$1", :_}, [], [:"$1"]}])
+    |> Enum.each(fn pid ->
+      if Process.alive?(pid) do
+        case DynamicSupervisor.terminate_child(Eclipse.PluginSupervisor, pid) do
+          :ok -> :ok
+          {:error, :not_found} -> catch_exit(GenServer.stop(pid, :normal, 500))
+        end
+      end
+    end)
+
     # Wait for all plugin processes to fully deregister from the Registry.
-    # Process.sleep is insufficient — Registry removal is async after process exit.
-    Enum.reduce_while(1..50, nil, fn _, _ ->
+    Enum.reduce_while(1..100, nil, fn _, _ ->
       if Registry.select(Eclipse.PluginRegistry, [{{:_, :_, :_}, [], [true]}]) == [] do
         {:halt, :ok}
       else
@@ -311,6 +324,32 @@ defmodule Eclipse.PluginManagerTest do
       plugins = Eclipse.PluginManager.list()
       refute Map.has_key?(plugins, ConnTracker)
     end
+  end
+
+  # ---------------------------------------------------------------------------
+  # start/1 — restart a previously loaded, stopped plugin
+  # ---------------------------------------------------------------------------
+
+  @tag :plg03
+  test "start/1 returns :ok and plugin becomes :running after being stopped" do
+    :ok = Eclipse.PluginManager.load([A])
+    [{pid, _}] = Registry.lookup(Eclipse.PluginRegistry, A)
+    :ok = Eclipse.PluginManager.stop(A)
+
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
+
+    assert :ok = Eclipse.PluginManager.start(A)
+    plugins = Eclipse.PluginManager.list()
+    assert plugins[A].status == :running
+
+    # Stop explicitly before test exits so on_exit sees a clean Registry
+    :ok = Eclipse.PluginManager.stop(A)
+  end
+
+  @tag :plg03
+  test "start/1 returns {:error, :not_loaded} for a module never loaded" do
+    assert {:error, :not_loaded} = Eclipse.PluginManager.start(A)
   end
 end
 

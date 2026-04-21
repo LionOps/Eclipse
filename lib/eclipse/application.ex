@@ -8,28 +8,7 @@ defmodule Eclipse.Application do
 
   @impl true
   def start(_type, _args) do
-    # Start as a named node in :dev for IEx remote shell access (NET-10).
-    # In non-dev environments, node_name is not configured and we skip naming.
-    case Application.get_env(:eclipse, :node_name) do
-      nil ->
-        :ok
-
-      node_name ->
-        cookie = Application.get_env(:eclipse, :node_cookie, :eclipse_dev)
-
-        case Node.start(node_name, name_domain: :longnames) do
-          {:ok, _} ->
-            Node.set_cookie(cookie)
-
-          {:error, reason} ->
-            Logger.warning(
-              "Eclipse: could not start distributed node (#{inspect(reason)}) — " <>
-                "IEx remote shell unavailable. Is epmd running?"
-            )
-        end
-    end
-
-    listen_port = Application.fetch_env!(:eclipse, :listen_port)
+    {listen_port, plugin_list} = resolve_startup_config()
 
     children = [
       Eclipse.PluginRegistry.child_spec([]),
@@ -39,6 +18,122 @@ defmodule Eclipse.Application do
     ]
 
     opts = [strategy: :one_for_one, name: Eclipse.Supervisor]
-    Supervisor.start_link(children, opts)
+    {:ok, sup_pid} = Supervisor.start_link(children, opts)
+
+    Logger.info("Eclipse proxy listening on port #{listen_port}")
+
+    # Load plugins after supervisor is running (PluginManager must be started first)
+    unless plugin_list == [] do
+      Eclipse.PluginManager.load(plugin_list)
+      plugin_names = Enum.map_join(plugin_list, ", ", fn {m, _} -> inspect(m) end)
+      Logger.info("Loaded #{length(plugin_list)} plugin(s): #{plugin_names}")
+    end
+
+    {:ok, sup_pid}
+  end
+
+  # In :test env, skip profile loading — tests set mud_host/mud_port via Application.put_env
+  # in their own setup blocks (see connection_handler_test.exs). listen_port comes from
+  # Application env (set via config/config.exs test block).
+  defp resolve_startup_config do
+    if Application.get_env(:eclipse, :skip_profile_loading, false) do
+      listen_port = Application.get_env(:eclipse, :listen_port, 7777)
+      {listen_port, []}
+    else
+      # Load profile: CLI arg → ECLIPSE_PROFILE env → crash with clear message (D-04)
+      profile_name = resolve_profile_name()
+
+      {:ok, profile} =
+        case Eclipse.Config.load_profile(profile_name) do
+          {:ok, p} ->
+            {:ok, p}
+
+          {:error, reason} ->
+            raise "Eclipse: failed to load profile '#{profile_name}' — #{inspect(reason)}"
+        end
+
+      # Load per-plugin TOML config overrides (user-authored) and persisted state.
+      # State takes precedence over user config for the same keys.
+      plugin_configs = Eclipse.Config.load_plugin_configs(profile_name)
+      plugin_state = Eclipse.Config.load_plugin_state(profile_name)
+
+      # Put profile values in Application env so ConnectionHandler.init/1 continues
+      # reading from Application env at connection time (no changes to ConnectionHandler needed).
+      # Guard against missing required keys with clear error messages instead of
+      # FunctionClauseError from nil["key"] access.
+      server =
+        Map.get(profile, "server") ||
+          raise "Eclipse: profile '#{profile_name}' is missing required [server] section"
+
+      mud_host =
+        Map.get(server, "host") ||
+          raise "Eclipse: profile '#{profile_name}' is missing server.host"
+
+      mud_port =
+        Map.get(server, "port") ||
+          raise "Eclipse: profile '#{profile_name}' is missing server.port"
+
+      listen_port =
+        Map.get(profile, "listen_port") ||
+          raise "Eclipse: profile '#{profile_name}' is missing listen_port"
+
+      Application.put_env(:eclipse, :mud_host, mud_host)
+      Application.put_env(:eclipse, :mud_port, mud_port)
+
+      # Build [{module, validated_opts}] tuples for PluginManager.load/1
+      plugin_modules = get_in(profile, ["plugins", "autoload"]) || []
+
+      plugin_list =
+        Enum.map(plugin_modules, fn mod_str ->
+          module = Module.concat([mod_str])
+
+          case Code.ensure_loaded(module) do
+            {:module, _} ->
+              config_key = Eclipse.Config.module_to_config_key(module)
+
+              overrides =
+                Map.merge(
+                  Map.get(plugin_configs, config_key, %{}),
+                  Map.get(plugin_state, config_key, %{})
+                )
+
+              opts = Eclipse.Config.build_plugin_opts(module, overrides)
+              {module, opts}
+
+            {:error, reason} ->
+              raise "Eclipse: plugin #{mod_str} listed in profile but could not be loaded (#{reason}). " <>
+                      "Check your profile's plugins.autoload list."
+          end
+        end)
+
+      {listen_port, plugin_list}
+    end
+  end
+
+  defp resolve_profile_name do
+    name =
+      case System.get_env("ECLIPSE_PROFILE") do
+        nil ->
+          available = Eclipse.Config.list_profiles()
+
+          raise """
+          Eclipse: no profile specified. Use:
+            mix eclipse.start --profile <name>
+          Or set the ECLIPSE_PROFILE environment variable.
+          Available profiles: #{inspect(available)}
+          """
+
+        n ->
+          n
+      end
+
+    # ASVS V5 input validation: reject path traversal attempts in profile name.
+    # Profile names must be simple directory names — no slashes, no dot-dot, no leading dots.
+    if String.contains?(name, "/") or String.contains?(name, "..") or
+         String.starts_with?(name, ".") do
+      raise "Eclipse: invalid profile name '#{name}' — profile names must be simple directory names (no '/', no '..', no leading '.')"
+    end
+
+    name
   end
 end

@@ -1,0 +1,13 @@
+listen_port = 7777
+
+[server]
+host = "aetolia.com"
+port = 23
+
+[plugins]
+autoload = [
+  # "Eclipse.Triage"
+]
+mount = "horse"
+hp_threshold = 85
+mp_threshold = 85

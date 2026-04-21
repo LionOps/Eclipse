@@ -45,6 +45,31 @@ defmodule Eclipse.TestPlugin.StateRetainer do
   end
 end
 
+defmodule Eclipse.TestPlugin.WithConfig do
+  @moduledoc "Test plugin with @eclipse_config schema and runtime/config state shape."
+  use Eclipse.Plugin, name: :test_plugin_with_config, deps: []
+
+  @eclipse_config [
+    mount: [type: :atom, default: :horse],
+    hp_threshold: [type: :pos_integer, default: 80]
+  ]
+
+  def __eclipse_config__, do: @eclipse_config
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_with_config, deps: []},
+       config: %{
+         mount: Keyword.get(opts, :mount, :horse),
+         hp_threshold: Keyword.get(opts, :hp_threshold, 80)
+       },
+       runtime: %{active: false}
+     }}
+  end
+end
+
 defmodule Eclipse.TestPlugin.ConnTracker do
   @moduledoc """
   Test plugin that tracks whether notify_connected has been called.

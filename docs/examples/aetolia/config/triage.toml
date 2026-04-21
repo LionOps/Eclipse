@@ -1,0 +1,7 @@
+# Example per-plugin config overrides for Eclipse.Triage.
+# Place this file at ~/.config/eclipse/profiles/aetolia/config/triage.toml.
+# Keys here override the plugin's schema defaults at startup.
+
+mount = "horse"
+hp_threshold = 85
+mp_threshold = 85

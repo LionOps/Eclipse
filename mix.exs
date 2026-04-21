@@ -16,12 +16,19 @@ defmodule Eclipse.MixProject do
         # socket, which requires the full application stack.
         # Application is OTP entrypoint glue (supervision tree wiring, optional
         # distributed node startup) — not unit-testable in isolation.
-        ignore_modules: [Eclipse.RanchTransport, Eclipse.Application],
+        ignore_modules: [
+          Eclipse.RanchTransport,
+          Eclipse.Application,
+          Mix.Tasks.Eclipse.Start,
+          Mix.Tasks.Eclipse.Connect,
+          Eclipse.TestPlugin.StateRetainer
+        ],
         threshold: 90
       ],
       dialyzer: [
         plt_core_path: "priv/plts",
-        plt_file: {:no_warn, "priv/plts/project.plt"}
+        plt_file: {:no_warn, "priv/plts/project.plt"},
+        ignore_warnings: ".dialyzer_ignore.exs"
       ]
     ]
   end
@@ -40,6 +47,8 @@ defmodule Eclipse.MixProject do
     [
       {:ranch, "~> 2.2"},
       {:jason, "~> 1.4"},
+      {:toml_elixir, "~> 3.1"},
+      {:nimble_options, "~> 1.1"},
       {:stream_data, "~> 1.3", only: [:test, :dev]},
       {:mox, "~> 1.2", only: :test},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},

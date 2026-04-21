@@ -40,8 +40,10 @@ defmodule Eclipse.Plugin do
   - `{:__eclipse_connected__, connection_pid}` — triggers `handle_connected/2`
   - `:__eclipse_disconnected__` — triggers `handle_disconnected/1`
 
-  Plugin authors MUST NOT define `handle_info({:__eclipse_connected__, ...}, ...)` or
-  `handle_info(:__eclipse_disconnected__, ...)` clauses — these are reserved for framework use.
+  Plugin authors MUST NOT override `handle_info/2` — the framework uses it exclusively
+  for lifecycle routing. To handle custom messages (e.g., `Process.send_after` timers),
+  override `handle_custom_message/2` instead. The catch-all `handle_info/2` clause
+  delegates all unmatched messages to `handle_custom_message/2`.
   """
 
   # ---------------------------------------------------------------------------
@@ -74,13 +76,25 @@ defmodule Eclipse.Plugin do
   @callback handle_connected(connection :: pid(), state :: map()) :: {:ok, map()}
   @callback handle_disconnected(state :: map()) :: {:ok, map()}
 
+  @doc """
+  Handle custom (non-framework) messages sent to the plugin process.
+
+  Override this callback to process `Process.send_after/3` timer messages or any
+  other messages sent directly to the plugin pid. The framework's `handle_info/2`
+  is not overridable — this callback is the safe extension point.
+
+  Default implementation logs a warning and returns state unchanged.
+  """
+  @callback handle_custom_message(msg :: term(), state :: map()) :: {:ok, map()}
+
   @optional_callbacks [
     handle_server_line: 2,
     handle_client_command: 2,
     handle_gmcp: 3,
     handle_event: 2,
     handle_connected: 2,
-    handle_disconnected: 1
+    handle_disconnected: 1,
+    handle_custom_message: 2
   ]
 
   # ---------------------------------------------------------------------------
@@ -103,6 +117,61 @@ defmodule Eclipse.Plugin do
       # ------------------------------------------------------------------
 
       def __eclipse_deps__, do: @eclipse_deps
+
+      # ------------------------------------------------------------------
+      # __eclipse_table__/0 — injected ETS table name for this plugin (D-11).
+      # Returns a stable atom derived from the module name:
+      #   Eclipse.Mapper -> :eclipse_mapper
+      #   Eclipse.Triage -> :eclipse_triage
+      # String.to_atom/1 is safe here — input is the module name (compile-time
+      # bounded set), not arbitrary user input.
+      # ------------------------------------------------------------------
+
+      def __eclipse_table__ do
+        ("eclipse_" <> Eclipse.Config.module_to_config_key(__MODULE__))
+        |> String.to_atom()
+      end
+
+      # ------------------------------------------------------------------
+      # create_plugin_table/0 — framework helper for ETS-using plugins.
+      # Creates the plugin's named ETS table with PluginManager automatically
+      # set as heir, so the table survives plugin crashes without data loss.
+      # Plugin authors call this in eclipse_init/1 instead of raw :ets.new/2.
+      # If PluginManager is not running (e.g., unit tests), no heir is set.
+      # ------------------------------------------------------------------
+
+      def create_plugin_table do
+        table = __eclipse_table__()
+
+        case :ets.whereis(table) do
+          :undefined -> :ok
+          tid -> :ets.delete(tid)
+        end
+
+        base_opts = [:named_table, :public, :set, {:read_concurrency, true}]
+
+        opts =
+          case Process.whereis(Eclipse.PluginManager) do
+            nil -> base_opts
+            pm_pid -> [{:heir, pm_pid, nil} | base_opts]
+          end
+
+        :ets.new(table, opts)
+        :ok
+      end
+
+      # ------------------------------------------------------------------
+      # __eclipse_config__/0 — returns the plugin's NimbleOptions schema keyword list.
+      # Default returns []. Plugin authors who need configurable options define:
+      #   @eclipse_config [mount: [type: :atom, default: :horse], ...]
+      #   def __eclipse_config__, do: @eclipse_config
+      # The @eclipse_config attribute is captured at compile time in the plugin module.
+      # Module.get_attribute/2 cannot be used here because the macro default runs at runtime
+      # on an already-compiled module — it would raise ArgumentError. Plugin authors must
+      # explicitly define __eclipse_config__/0 to return @eclipse_config (see WithConfig).
+      # ------------------------------------------------------------------
+
+      def __eclipse_config__, do: []
 
       # ------------------------------------------------------------------
       # start_link/1 — register via Eclipse.PluginRegistry on start
@@ -199,16 +268,29 @@ defmodule Eclipse.Plugin do
       # Default connection lifecycle callbacks
       # ------------------------------------------------------------------
 
-      # D-05: default handle_connected resets state to fresh init result, preserving original opts
       @impl Eclipse.Plugin
       def handle_connected(_conn_pid, state) do
         opts = get_in(state, [:__eclipse__, :opts]) || []
-        {:ok, fresh_state} = eclipse_init(opts)
 
-        fresh_state =
-          Map.update(fresh_state, :__eclipse__, %{opts: opts}, &Map.put(&1, :opts, opts))
+        case eclipse_init(opts) do
+          {:ok, fresh_state} ->
+            fresh_state =
+              Map.update(fresh_state, :__eclipse__, %{opts: opts}, &Map.put(&1, :opts, opts))
 
-        {:ok, fresh_state}
+            # Preserve :config across reconnect if state has a :config key (D-13).
+            if Map.has_key?(state, :config) do
+              {:ok, %{fresh_state | config: state.config}}
+            else
+              {:ok, fresh_state}
+            end
+
+          other ->
+            Logger.warning(
+              "#{__MODULE__}: eclipse_init/1 returned #{inspect(other)} on reconnect — retaining existing state"
+            )
+
+            {:ok, state}
+        end
       end
 
       @impl Eclipse.Plugin
@@ -234,18 +316,37 @@ defmodule Eclipse.Plugin do
       end
 
       @impl GenServer
+      def handle_info({:__eclipse_client_command__, command}, state) do
+        {:ok, new_state} = handle_client_command(command, state)
+        {:noreply, new_state}
+      end
+
+      @impl GenServer
       def handle_info(msg, state) do
-        Logger.warning("#{__MODULE__}: unhandled handle_info message: #{inspect(msg)}")
-        {:noreply, state}
+        {:ok, new_state} = handle_custom_message(msg, state)
+        {:noreply, new_state}
+      end
+
+      # ------------------------------------------------------------------
+      # handle_custom_message/2 — plugin hook for custom timer/process messages.
+      # Override this (not handle_info/2) to handle messages like Process.send_after
+      # without risking accidental shadowing of framework lifecycle clauses.
+      # Default: logs unhandled messages and returns state unchanged.
+      # ------------------------------------------------------------------
+
+      @impl Eclipse.Plugin
+      def handle_custom_message(msg, state) do
+        Logger.warning("#{__MODULE__}: unhandled message: #{inspect(msg)}")
+        {:ok, state}
       end
 
       # ------------------------------------------------------------------
       # defoverridable — plugin-overridable functions.
       # NOTE: GenServer.init/1 and handle_continue/2 are NOT listed here —
       # they are framework internals. Plugins override eclipse_init/1 instead.
-      # handle_info/2 is overridable so plugin authors can handle custom
-      # messages (e.g., Process.send_after timers) without losing the default
-      # logging behaviour.
+      # handle_info/2 is intentionally NOT overridable — plugins override
+      # handle_custom_message/2 instead to prevent accidental shadowing of
+      # framework lifecycle messages (:__eclipse_connected__, etc.).
       # ------------------------------------------------------------------
 
       defoverridable eclipse_init: 1,
@@ -256,7 +357,9 @@ defmodule Eclipse.Plugin do
                      handle_event: 2,
                      handle_connected: 2,
                      handle_disconnected: 1,
-                     handle_info: 2
+                     handle_custom_message: 2,
+                     __eclipse_config__: 0,
+                     __eclipse_table__: 0
     end
   end
 end

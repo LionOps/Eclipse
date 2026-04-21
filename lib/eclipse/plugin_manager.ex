@@ -104,6 +104,16 @@ defmodule Eclipse.PluginManager do
     GenServer.cast(__MODULE__, :disconnected)
   end
 
+  @doc """
+  Dispatch a proxy command string to all running plugins via handle_client_command/2.
+  Plugins receive this as {:__eclipse_client_command__, command} in their handle_info/2,
+  which delegates to handle_client_command/2.
+  Phase 4 placeholder — Phase 6 STR-07 proxy command layer replaces this mechanism.
+  """
+  def dispatch_command(command) when is_binary(command) do
+    GenServer.cast(__MODULE__, {:proxy_command, command})
+  end
+
   # ---------------------------------------------------------------------------
   # GenServer callbacks
   # ---------------------------------------------------------------------------
@@ -231,6 +241,12 @@ defmodule Eclipse.PluginManager do
   end
 
   @impl GenServer
+  def handle_cast({:proxy_command, command}, state) do
+    dispatch_to_all({:__eclipse_client_command__, command})
+    {:noreply, state}
+  end
+
+  @impl GenServer
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.monitors, ref) do
       {nil, _monitors} ->
@@ -240,10 +256,16 @@ defmodule Eclipse.PluginManager do
       {module, monitors} ->
         new_status = if reason in [:normal, :shutdown], do: :stopped, else: :crashed
 
-        Logger.warning(
-          "Eclipse.PluginManager: plugin #{inspect(module)} went DOWN — " <>
-            "reason: #{inspect(reason)}, marking #{new_status}"
-        )
+        if new_status == :crashed do
+          Logger.warning(
+            "Eclipse.PluginManager: plugin #{inspect(module)} crashed — " <>
+              "reason: #{inspect(reason)}"
+          )
+        else
+          Logger.debug(
+            "Eclipse.PluginManager: plugin #{inspect(module)} stopped (#{inspect(reason)})"
+          )
+        end
 
         new_plugins =
           Map.update(state.plugins, module, %{status: new_status, opts: []}, fn entry ->
@@ -252,6 +274,14 @@ defmodule Eclipse.PluginManager do
 
         {:noreply, %{state | plugins: new_plugins, monitors: monitors}}
     end
+  end
+
+  @impl GenServer
+  def handle_info({:"ETS-TRANSFER", table, _from_pid, _heir_data}, state) do
+    :ets.delete(table)
+    {:noreply, state}
+  rescue
+    _ -> {:noreply, state}
   end
 
   @impl GenServer

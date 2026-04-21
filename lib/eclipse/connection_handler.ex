@@ -149,15 +149,27 @@ defmodule Eclipse.ConnectionHandler do
   end
 
   # Client → Server: data arriving from the MUD client (e.g., Mudlet)
+  # Phase 4: check for proxy command prefix before forwarding to server (D-15/D-16).
+  # Phase 6 STR-07 replaces this mechanism entirely — no durable API investment here.
   def handle_info({:tcp, socket, data}, %{client_socket: socket} = state) do
-    case :gen_tcp.send(state.server_socket, data) do
-      :ok ->
-        :ok = state.transport.setopts(socket, active: :once)
-        {:noreply, state}
+    if proxy_command?(data) do
+      # Dispatch to plugins, do NOT forward to server
+      if Process.whereis(Eclipse.PluginManager) do
+        Eclipse.PluginManager.dispatch_command(String.trim(data))
+      end
 
-      {:error, reason} ->
-        Logger.warning("Eclipse: server send failed — #{inspect(reason)}, shutting down")
-        {:stop, reason, state}
+      :ok = state.transport.setopts(socket, active: :once)
+      {:noreply, state}
+    else
+      case :gen_tcp.send(state.server_socket, data) do
+        :ok ->
+          :ok = state.transport.setopts(socket, active: :once)
+          {:noreply, state}
+
+        {:error, reason} ->
+          Logger.warning("Eclipse: server send failed — #{inspect(reason)}, shutting down")
+          {:stop, reason, state}
+      end
     end
   end
 
@@ -212,6 +224,11 @@ defmodule Eclipse.ConnectionHandler do
   # ---------------------------------------------------------------------------
   # Private helpers
   # ---------------------------------------------------------------------------
+
+  # Phase 4 proxy command prefix (D-16: Phase 6 replaces this mechanism).
+  # "#eclipse " (with trailing space) is unlikely to conflict with MUD input.
+  defp proxy_command?(<<"#eclipse ", _rest::binary>>), do: true
+  defp proxy_command?(_), do: false
 
   # Avoid sending empty binaries to the socket — some transports treat <<>> as a no-op
   # but it is cleaner to skip the call entirely.
