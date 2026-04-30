@@ -1,33 +1,67 @@
 defmodule Eclipse.GmcpParser do
   @moduledoc """
-  Parses GMCP subnegotiation payloads into Eclipse.GMCP.Message structs.
+  Parses GMCP subnegotiation payloads into %Eclipse.Segment{type: :gmcp} structs.
 
   Decisions implemented here:
-    D-02: Defines the GMCP parsing step. Returns Eclipse.GMCP.Message structs
-          whose type is locked in this phase for Phase 3 plugin pattern-matching.
-          Actual dispatch to plugins is deferred to Phase 7.
+    D-02: Defines the GMCP parsing step. Returns parsed Segments whose
+          type is locked for plugin pattern-matching downstream.
+    D-16/D-17 (Phase 5.2 Plan 02): emit %Eclipse.Segment{type: :gmcp,
+          source: :server, header:, body:} as the unified GMCP-on-the-wire
+          representation that flows through the middleware chain.
 
   GMCP payload format: "Package.Name {json_body}" or "Package.Name" (no body).
 
-  Error handling: Jason.decode! raises on malformed JSON. The caller
-  (ConnectionHandler.process_server_events) wraps this in a try/rescue so that
-  a bad GMCP payload does not crash ConnectionHandler (see Plan 04, T-02-04-02).
+  Error handling (per threat-model T-05.2-02-02 mitigation): malformed JSON
+  in the body is coerced to body: nil so a hostile MUD cannot crash the
+  proxy with bad GMCP. The header is preserved either way; downstream code
+  can decide whether body: nil means "no payload sent" or "payload was
+  malformed" (currently both flow through the same code path).
   """
+
+  require Logger
+
+  # Inherits the same MapSet opaque-contract false-positive as Eclipse.Segment
+  # constructors (see lib/eclipse/segment.ex @dialyzer note). The empty MapSet
+  # produced by Eclipse.Segment.gmcp/3 is opaque, so any spec that returns
+  # Eclipse.Segment.t() trips Dialyzer's contract_with_opaque check.
+  @dialyzer {:no_contracts, parse: 1}
 
   @doc """
-  Parse a raw GMCP subnegotiation binary into an Eclipse.GMCP.Message.
+  Parse a raw GMCP subnegotiation binary into an %Eclipse.Segment{type: :gmcp}.
 
-  Returns %Eclipse.GMCP.Message{header: binary(), body: map() | nil}.
-  Raises Jason.DecodeError on malformed JSON body — caller is responsible
-  for rescue (see ConnectionHandler.process_server_events).
+  Returns %Eclipse.Segment{type: :gmcp, source: :server, header: binary,
+  body: map | nil}. Never raises — malformed JSON results in body: nil.
   """
+  @spec parse(binary()) :: Eclipse.Segment.t()
   def parse(payload) when is_binary(payload) do
     case String.split(payload, " ", parts: 2) do
       [header] ->
-        %Eclipse.GMCP.Message{header: header, body: nil}
+        Eclipse.Segment.gmcp(header, nil)
 
       [header, json_body] ->
-        %Eclipse.GMCP.Message{header: header, body: Jason.decode!(json_body)}
+        case Jason.decode(json_body) do
+          {:ok, body} when is_map(body) ->
+            Eclipse.Segment.gmcp(header, body)
+
+          {:ok, decoded} ->
+            # Phase 05.3 D-24 (IN-04) — Real-world GMCP packages always send
+            # objects per protocol; a non-map body (number, list, string) is
+            # observability-worth logging at debug level. Caller still gets
+            # body: nil (existing contract — unchanged).
+            Logger.debug(
+              "Eclipse.GmcpParser: non-map JSON body dropped — " <>
+                "package=#{inspect(header)}, body=#{inspect(decoded)}"
+            )
+
+            Eclipse.Segment.gmcp(header, nil)
+
+          {:error, _reason} ->
+            # Malformed JSON: preserve header, body: nil. Hostile MUD
+            # protection per T-05.2-02-02. (No log — malformed JSON is
+            # already implicitly a wire-protocol violation; logging every
+            # malformed packet would amplify a deliberate flood.)
+            Eclipse.Segment.gmcp(header, nil)
+        end
     end
   end
 end

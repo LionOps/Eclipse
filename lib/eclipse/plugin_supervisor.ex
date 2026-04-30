@@ -26,9 +26,16 @@ defmodule Eclipse.PluginSupervisor do
 
   @impl true
   def init(_opts) do
+    # max_restarts: configurable via Application env so tests can set a higher value
+    # without changing production behaviour. Default: 5 in 60 seconds (caps runaway
+    # restart loops for misbehaving plugins — T-03-02 / D mitigate).
+    # Test env sets a higher limit because crash-safety tests intentionally crash
+    # PipelineCrasher and Crasher plugins multiple times across many test cases.
+    max_restarts = Application.get_env(:eclipse, :plugin_supervisor_max_restarts, 5)
+
     DynamicSupervisor.init(
       strategy: :one_for_one,
-      max_restarts: 5,
+      max_restarts: max_restarts,
       max_seconds: 60
     )
   end
@@ -45,7 +52,18 @@ defmodule Eclipse.PluginSupervisor do
       restart: :transient
     }
 
-    DynamicSupervisor.start_child(__MODULE__, child_spec)
+    case DynamicSupervisor.start_child(__MODULE__, child_spec) do
+      {:ok, pid} ->
+        # Synchronize with handle_continue so the caller knows the plugin is
+        # fully initialized and registered in PluginRegistry before returning.
+        # GenServer processes handle_continue before any mailbox message, so
+        # :sys.get_state/1 returns only after registration is complete.
+        :sys.get_state(pid)
+        {:ok, pid}
+
+      other ->
+        other
+    end
   end
 
   @doc """
@@ -56,11 +74,7 @@ defmodule Eclipse.PluginSupervisor do
   def stop_plugin(module) do
     case Registry.lookup(Eclipse.PluginRegistry, module) do
       [{pid, _} | _] ->
-        if Process.alive?(pid) do
-          DynamicSupervisor.terminate_child(__MODULE__, pid)
-        else
-          {:error, :not_found}
-        end
+        DynamicSupervisor.terminate_child(__MODULE__, pid)
 
       [] ->
         {:error, :not_found}

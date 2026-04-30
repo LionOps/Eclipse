@@ -82,10 +82,13 @@ defmodule Eclipse.PluginSupervisorTest do
     test ":transient restart — stopped plugin does NOT restart automatically" do
       {:ok, pid} = Eclipse.PluginSupervisor.start_plugin(Eclipse.TestPlugin.A, [])
 
+      # Monitor BEFORE stopping — terminate_child is synchronous, so monitoring
+      # after stop races against an already-dead pid.
+      ref = Process.monitor(pid)
+
       # Stop cleanly via supervisor (normal shutdown)
       :ok = Eclipse.PluginSupervisor.stop_plugin(Eclipse.TestPlugin.A)
 
-      ref = Process.monitor(pid)
       assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
 
       # Wait a bit — :transient means it should NOT restart on normal exit

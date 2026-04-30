@@ -8,7 +8,10 @@ defmodule Eclipse.LineBufferTest do
     {_state, units} = Eclipse.LineBuffer.feed(%Eclipse.LineBuffer{}, "Hello world\r\n")
     assert length(units) == 1
     unit = hd(units)
+    assert %Eclipse.Segment{} = unit
     assert unit.type == :line
+    assert unit.source == :server
+    assert unit.flags == MapSet.new()
     assert unit.raw_text == "Hello world"
   end
 
@@ -19,6 +22,7 @@ defmodule Eclipse.LineBufferTest do
     assert length(units) == 2
     assert Enum.at(units, 0).raw_text == "line one"
     assert Enum.at(units, 1).raw_text == "line two"
+    assert Enum.all?(units, &match?(%Eclipse.Segment{type: :line}, &1))
   end
 
   test "holds partial line in buffer without emitting" do
@@ -40,6 +44,7 @@ defmodule Eclipse.LineBufferTest do
     {_state, [unit]} =
       Eclipse.LineBuffer.feed(%Eclipse.LineBuffer{}, "\e[31mRed text\e[0m\r\n")
 
+    assert %Eclipse.Segment{} = unit
     assert unit.raw_text == "\e[31mRed text\e[0m"
     assert unit.stripped_text == "Red text"
   end
@@ -51,10 +56,13 @@ defmodule Eclipse.LineBufferTest do
   end
 
   # -- prompt detection (NET-08) --
-  test "flush_as_prompt emits :prompt type" do
+  test "flush_as_prompt emits :prompt segment" do
     state = %Eclipse.LineBuffer{buf: "5000h, 5000m"}
     {_new_state, [unit]} = Eclipse.LineBuffer.flush_as_prompt(state)
+    assert %Eclipse.Segment{} = unit
     assert unit.type == :prompt
+    assert unit.source == :server
+    assert unit.flags == MapSet.new()
     assert unit.raw_text == "5000h, 5000m"
   end
 
@@ -66,15 +74,17 @@ defmodule Eclipse.LineBufferTest do
   test "prompt stripped_text has ANSI removed" do
     state = %Eclipse.LineBuffer{buf: "\e[32m5000h\e[0m, 5000m"}
     {_new_state, [unit]} = Eclipse.LineBuffer.flush_as_prompt(state)
+    assert %Eclipse.Segment{} = unit
     assert unit.type == :prompt
     assert unit.raw_text == "\e[32m5000h\e[0m, 5000m"
     assert unit.stripped_text == "5000h, 5000m"
   end
 
   # -- type tagging --
-  test "feed/2 emitted units have type :line" do
+  test "feed/2 emitted units have type :line and are %Eclipse.Segment{}" do
     {_state, units} = Eclipse.LineBuffer.feed(%Eclipse.LineBuffer{}, "a line\r\n")
     assert hd(units).type == :line
+    assert match?(%Eclipse.Segment{}, hd(units))
   end
 
   # -- buffer overflow guard (T-02-03-02) --

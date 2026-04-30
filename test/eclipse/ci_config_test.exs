@@ -29,8 +29,8 @@ defmodule Eclipse.CiConfigTest do
       assert String.contains?(@ci_yml, "otp-version: '28'")
     end
 
-    test "test job runs mix test --cover (D-04)" do
-      assert String.contains?(@ci_yml, "mix test --cover")
+    test "test job runs mix test --include benchmark --cover (D-04, Phase 05.2 Plan 01)" do
+      assert String.contains?(@ci_yml, "mix test --include benchmark --cover")
     end
 
     test "quality job runs mix format --check-formatted (D-01)" do

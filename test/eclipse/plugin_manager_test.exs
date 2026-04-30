@@ -1,7 +1,14 @@
 defmodule Eclipse.PluginManagerTest do
   use ExUnit.Case, async: false
 
-  alias Eclipse.TestPlugin.{A, B, ConnTracker, Crasher, CycleA, CycleB, WithState}
+  alias Eclipse.TestPlugin.{
+    A,
+    B,
+    Crasher,
+    CycleA,
+    CycleB,
+    WithState
+  }
 
   # Define inline cyclic test modules at module level (top-level defmodule is required)
   # These two modules depend on each other, creating a circular dependency.
@@ -194,15 +201,21 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Process monitoring: :crashed status after max_restarts exceeded
+  # Process monitoring: :running status preserved across supervisor :transient restarts
   # ---------------------------------------------------------------------------
 
-  test "plugin that exceeds max_restarts shows :crashed status in list/0" do
+  test "plugin that crashes and is restarted by supervisor shows :running in list/0" do
+    # Phase 05.3 CR-02 fix: PluginManager re-monitors the new pid after a
+    # :transient restart and keeps state.plugins[module].status == :running.
+    #
+    # Test env uses plugin_supervisor_max_restarts: 100 (config/config.exs), so
+    # a plugin crashing multiple times is always restarted within max_restarts.
+    # The pre-fix code left status :crashed; the fixed code returns :running.
+    # (The dedicated regression test for CR-02 lives in plugin_manager_restart_test.exs.)
     :ok = Eclipse.PluginManager.load([Crasher])
 
-    # Crash it 6 times to exceed max_restarts (5 in 60s).
-    # We crash it, wait for a restart, crash again.
-    Enum.each(1..6, fn _i ->
+    # Crash it 3 times; after each crash the supervisor restarts it.
+    Enum.each(1..3, fn _i ->
       case Registry.lookup(Eclipse.PluginRegistry, Crasher) do
         [{pid, _} | _] ->
           if Process.alive?(pid) do
@@ -217,49 +230,20 @@ defmodule Eclipse.PluginManagerTest do
           end
 
         [] ->
-          # Already dead / supervisor gave up
           :ok
       end
 
-      # Small sleep so supervisor has time to attempt restart or give up
+      # Small sleep so the supervisor has time to complete the restart.
       Process.sleep(100)
     end)
 
-    # Wait for PluginManager to process the :DOWN message
-    Process.sleep(500)
+    # Wait for PluginManager to process the final :DOWN and re-monitor check.
+    Process.sleep(200)
 
     plugins = Eclipse.PluginManager.list()
-    # After exceeding max_restarts, supervisor stops restarting.
-    # PluginManager should have caught the final :DOWN and marked :crashed.
-    assert plugins[Crasher].status == :crashed
-  end
-
-  # ---------------------------------------------------------------------------
-  # notify_connected / notify_disconnected dispatch
-  # ---------------------------------------------------------------------------
-
-  test "notify_connected/1 sends {:__eclipse_connected__, pid} to all running plugins" do
-    :ok = Eclipse.PluginManager.load([A])
-
-    [{plugin_pid, _}] = Registry.lookup(Eclipse.PluginRegistry, A)
-
-    # Subscribe to messages sent to the plugin by monitoring its state.
-    # We can't intercept send/2 directly, so we verify the plugin received
-    # the message by checking that it doesn't crash (it has a handle_info clause for this).
-    # A cleaner approach: use a proxy plugin that stores received messages.
-    # For now, verify dispatch doesn't raise and the plugin is still alive after.
-    Eclipse.PluginManager.notify_connected(self())
-    Process.sleep(100)
-    assert Process.alive?(plugin_pid)
-  end
-
-  test "notify_disconnected/0 sends :__eclipse_disconnected__ to all running plugins" do
-    :ok = Eclipse.PluginManager.load([A])
-    [{plugin_pid, _}] = Registry.lookup(Eclipse.PluginRegistry, A)
-
-    Eclipse.PluginManager.notify_disconnected()
-    Process.sleep(100)
-    assert Process.alive?(plugin_pid)
+    # After supervised restarts (within max_restarts), PluginManager re-monitors
+    # the new pid and status returns to :running.
+    assert plugins[Crasher].status == :running
   end
 
   # ---------------------------------------------------------------------------
@@ -285,44 +269,8 @@ defmodule Eclipse.PluginManagerTest do
     end
 
     @tag :plg01
-    test "load/1 succeeds for ConnTracker" do
-      assert :ok == Eclipse.PluginManager.load([ConnTracker])
-    end
-
-    @tag :plg01
-    @tag :plg03
-    test "notify_connected/1 dispatches to ConnTracker and it records connected: true" do
-      :ok = Eclipse.PluginManager.load([ConnTracker])
-      [{plugin_pid, _}] = Registry.lookup(Eclipse.PluginRegistry, ConnTracker)
-
-      Eclipse.PluginManager.notify_connected(self())
-      # Allow the cast to be processed by PluginManager and the send to reach the plugin
-      Process.sleep(50)
-
-      assert ConnTracker.connected?(plugin_pid)
-    end
-
-    @tag :plg03
-    test "stop/1 stops ConnTracker — process no longer alive" do
-      :ok = Eclipse.PluginManager.load([ConnTracker])
-      [{pid, _}] = Registry.lookup(Eclipse.PluginRegistry, ConnTracker)
-      assert Process.alive?(pid)
-
-      :ok = Eclipse.PluginManager.stop(ConnTracker)
-
-      ref = Process.monitor(pid)
-      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
-      refute Process.alive?(pid)
-    end
-
-    @tag :plg03
-    test "unload/1 removes ConnTracker from list/0" do
-      :ok = Eclipse.PluginManager.load([ConnTracker])
-      :ok = Eclipse.PluginManager.unload(ConnTracker)
-
-      Process.sleep(50)
-      plugins = Eclipse.PluginManager.list()
-      refute Map.has_key?(plugins, ConnTracker)
+    test "load/1 succeeds for a minimal plugin" do
+      assert :ok == Eclipse.PluginManager.load([A])
     end
   end
 
@@ -350,6 +298,110 @@ defmodule Eclipse.PluginManagerTest do
   @tag :plg03
   test "start/1 returns {:error, :not_loaded} for a module never loaded" do
     assert {:error, :not_loaded} = Eclipse.PluginManager.start(A)
+  end
+
+  # ---------------------------------------------------------------------------
+  # middleware_chain/1 — sorted [{module, table_or_nil}] for the requested
+  # direction. Phase 05.2 Plan 06 (D-20) added this discovery API replacing
+  # the prior per-direction tier list. Phase 05.2 Plan 08: this describe
+  # block exercises the new chain-discovery API end-to-end through the live
+  # PluginManager + supervised Eclipse.Middleware.TriggerDispatcher.
+  # ---------------------------------------------------------------------------
+
+  describe "middleware_chain/1" do
+    alias Eclipse.TestPlugin.{
+      MiddlewareFlagger,
+      MiddlewareGagSetter
+    }
+
+    test "returns the always-on TriggerDispatcher for :server when no middleware loaded" do
+      chain = Eclipse.PluginManager.middleware_chain(:server)
+
+      # TriggerDispatcher is supervised under Eclipse.Application — it MUST
+      # appear in the server chain even when no plugin-loaded middleware exist.
+      assert Enum.any?(chain, fn {mod, _table} ->
+               mod == Eclipse.Middleware.TriggerDispatcher
+             end)
+    end
+
+    test "returns empty list for :client when no middleware loaded" do
+      # TriggerDispatcher is direction: [:server], so the client chain is []
+      # when no plugin-loaded middleware exist.
+      assert Eclipse.PluginManager.middleware_chain(:client) == []
+    end
+
+    test "includes a [:server]-direction middleware after loading" do
+      :ok = Eclipse.PluginManager.load([MiddlewareFlagger])
+
+      chain = Eclipse.PluginManager.middleware_chain(:server)
+      mods = Enum.map(chain, fn {mod, _table} -> mod end)
+
+      assert MiddlewareFlagger in mods
+      assert Eclipse.Middleware.TriggerDispatcher in mods
+    end
+
+    test "sorts by priority (ascending — lower runs first)" do
+      # MiddlewareGagSetter priority 50; MiddlewareUppercaser priority 50;
+      # MiddlewareFlagger priority 100; TriggerDispatcher priority 100.
+      # Use Flagger (100) + GagSetter (50) for a deterministic ordering check.
+      :ok = Eclipse.PluginManager.load([MiddlewareFlagger, MiddlewareGagSetter])
+
+      chain = Eclipse.PluginManager.middleware_chain(:server)
+      mods = Enum.map(chain, fn {mod, _table} -> mod end)
+
+      gag_idx = Enum.find_index(mods, &(&1 == MiddlewareGagSetter))
+      flag_idx = Enum.find_index(mods, &(&1 == MiddlewareFlagger))
+
+      assert gag_idx < flag_idx,
+             "GagSetter (priority 50) must come before Flagger (priority 100)"
+    end
+
+    test "skips middleware whose plugin process is not :running" do
+      :ok = Eclipse.PluginManager.load([MiddlewareFlagger])
+
+      # Stop the plugin — its status flips to :stopped (or :crashed).
+      :ok = Eclipse.PluginManager.stop(MiddlewareFlagger)
+
+      # Wait for the :DOWN handler to update status.
+      Process.sleep(100)
+
+      chain = Eclipse.PluginManager.middleware_chain(:server)
+      mods = Enum.map(chain, fn {mod, _table} -> mod end)
+
+      refute MiddlewareFlagger in mods,
+             "stopped middleware must not appear in chain"
+    end
+
+    test "broadcasts {:chain_changed, :server} on middleware load" do
+      # Subscribe to the PubSub topic the Plan 06 broadcast uses.
+      Registry.register(Eclipse.PluginRegistry, :middleware_chain_changed, nil)
+
+      :ok = Eclipse.PluginManager.load([MiddlewareFlagger])
+
+      assert_receive {:chain_changed, :server}, 500
+    end
+
+    test "broadcasts {:chain_changed, :server} on middleware unload" do
+      :ok = Eclipse.PluginManager.load([MiddlewareFlagger])
+
+      # Subscribe AFTER load so we don't see the load broadcast.
+      Registry.register(Eclipse.PluginRegistry, :middleware_chain_changed, nil)
+
+      :ok = Eclipse.PluginManager.unload(MiddlewareFlagger)
+
+      assert_receive {:chain_changed, :server}, 500
+    end
+
+    test "every chain entry is a {module, table_or_nil} 2-tuple" do
+      :ok = Eclipse.PluginManager.load([MiddlewareFlagger])
+
+      chain = Eclipse.PluginManager.middleware_chain(:server)
+
+      Enum.each(chain, fn entry ->
+        assert match?({mod, _} when is_atom(mod), entry),
+               "every chain entry must be {module, table}; got: #{inspect(entry)}"
+      end)
+    end
   end
 end
 

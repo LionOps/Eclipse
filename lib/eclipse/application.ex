@@ -13,7 +13,12 @@ defmodule Eclipse.Application do
     children = [
       Eclipse.PluginRegistry.child_spec([]),
       Eclipse.PluginSupervisor,
+      # PluginManager is the ETS heir for the trigger tables, so it MUST start
+      # before TriggerDispatcher whose `handle_continue(:create_tables, _)`
+      # uses Process.whereis(Eclipse.PluginManager) to wire the heir option.
+      # (Pitfall 3 + Open Question 4 ordering.)
       Eclipse.PluginManager,
+      Eclipse.Middleware.TriggerDispatcher,
       Eclipse.Listener.child_spec(port: listen_port)
     ]
 

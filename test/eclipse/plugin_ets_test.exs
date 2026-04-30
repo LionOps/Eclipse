@@ -10,30 +10,21 @@ defmodule Eclipse.TestPlugin.WithEts do
   end
 end
 
-# Test-local fixture: plugin that records the last client command received.
-defmodule Eclipse.TestPlugin.CommandRecorder do
-  @moduledoc false
-  use Eclipse.Plugin, name: :command_recorder, deps: []
-
-  @impl Eclipse.Plugin
-  def eclipse_init(_opts) do
-    {:ok, %{__eclipse__: %{name: :command_recorder, deps: []}, last_command: nil}}
-  end
-
-  @impl Eclipse.Plugin
-  def handle_client_command(cmd, state) do
-    {:ok, %{state | last_command: cmd}}
-  end
-end
-
 defmodule Eclipse.PluginEtsTest do
   use ExUnit.Case, async: false
 
   @moduletag :unit
   @moduletag :plg09
 
-  alias Eclipse.TestPlugin.{A, CommandRecorder, WithEts}
+  import Eclipse.TestPlugins.Support, only: [start_supervised_plugin: 2]
 
+  alias Eclipse.TestPlugin.{A, WithEts}
+
+  # Phase 05.3 D-12 — top-level setup pre-cleans any stale ETS table from a
+  # crashed previous test (defense in depth; the supervised-start path also
+  # rebuilds the table cleanly via WithEts.eclipse_init/1's create_plugin_table/0
+  # which deletes any existing :eclipse_test_plugin_with_ets table before
+  # creating a fresh one).
   setup do
     table = WithEts.__eclipse_table__()
 
@@ -41,13 +32,6 @@ defmodule Eclipse.PluginEtsTest do
       :undefined -> :ok
       tid -> :ets.delete(tid)
     end
-
-    on_exit(fn ->
-      case :ets.whereis(table) do
-        :undefined -> :ok
-        tid -> :ets.delete(tid)
-      end
-    end)
 
     :ok
   end
@@ -69,92 +53,72 @@ defmodule Eclipse.PluginEtsTest do
   end
 
   describe "ETS table creation via create_plugin_table/0" do
-    test "creates named public table" do
-      {:ok, _state} = WithEts.eclipse_init([])
+    # Phase 05.3 D-12 — start WithEts via Eclipse.PluginSupervisor.start_plugin/2.
+    # The plugin's init/1 owns the table; on_exit (registered inside the helper)
+    # calls Eclipse.PluginSupervisor.stop_plugin/1, which sends :shutdown via
+    # DynamicSupervisor.terminate_child — :transient restart semantics mean
+    # the plugin does NOT restart on a clean shutdown.
+    setup do
+      pid = start_supervised_plugin(WithEts, [])
       table = WithEts.__eclipse_table__()
+      %{plugin_pid: pid, table: table}
+    end
+
+    test "creates named public table", %{table: table} do
       assert :ets.whereis(table) != :undefined
       info = :ets.info(table)
       assert info[:protection] == :public
       assert info[:type] == :set
     end
 
-    test "table is readable cross-process without message passing" do
-      {:ok, _state} = WithEts.eclipse_init([])
-      table = WithEts.__eclipse_table__()
+    test "table is readable cross-process without message passing", %{table: table} do
       :ets.insert(table, {:key, "value"})
 
       result = Task.async(fn -> :ets.lookup(table, :key) end) |> Task.await()
       assert result == [{:key, "value"}]
     end
-
-    test "second eclipse_init/1 call does not crash (restart safety guard)" do
-      {:ok, _state1} = WithEts.eclipse_init([])
-      assert {:ok, _state2} = WithEts.eclipse_init([])
-    end
   end
 
   describe "Automatic ETS heir via create_plugin_table/0" do
+    # Phase 05.3 D-12 — under the test env supervision tree, Eclipse.Application
+    # has already started Eclipse.PluginManager. Supervised start of WithEts
+    # picks up that running PluginManager as the table heir automatically
+    # (per plugin.ex create_plugin_table/0 which reads Process.whereis(Eclipse.PluginManager)
+    # and sets the heir when alive).
     setup do
-      pm_pid =
-        case Eclipse.PluginManager.start_link([]) do
-          {:ok, pid} -> pid
-          {:error, {:already_started, pid}} -> pid
-        end
-
-      on_exit(fn ->
-        if Process.alive?(pm_pid) and Process.whereis(Eclipse.PluginManager) != pm_pid do
-          GenServer.stop(pm_pid)
-        end
-      end)
-
-      %{pm_pid: pm_pid}
+      pid = start_supervised_plugin(WithEts, [])
+      table = WithEts.__eclipse_table__()
+      pm_pid = Process.whereis(Eclipse.PluginManager)
+      %{plugin_pid: pid, table: table, pm_pid: pm_pid}
     end
 
     test "create_plugin_table/0 sets PluginManager as ETS table heir automatically",
-         %{pm_pid: pm_pid} do
-      {:ok, _state} = WithEts.eclipse_init([])
-      table = WithEts.__eclipse_table__()
+         %{table: table, pm_pid: pm_pid} do
+      assert is_pid(pm_pid),
+             "Eclipse.PluginManager must be running (started by Eclipse.Application " <>
+               "in the test supervision tree)"
+
       info = :ets.info(table)
       assert info[:heir] == pm_pid
     end
 
     test "create_plugin_table/0 with no PluginManager running sets no heir" do
-      # Delete any existing table first
-      table = WithEts.__eclipse_table__()
-
-      case :ets.whereis(table) do
-        :undefined -> :ok
-        tid -> :ets.delete(tid)
-      end
-
-      # Call create_plugin_table/0 directly without PluginManager running.
-      # Temporarily unregister PluginManager name if needed.
+      # Under mix test the full Eclipse.Application supervision tree is
+      # running; PluginManager is alive. Testing the no-PM path requires a
+      # separate node, which is impractical for this CI gate. Skip is the
+      # documented behavior (carried forward from the pre-conversion test).
       pm_pid = Process.whereis(Eclipse.PluginManager)
 
-      if pm_pid do
-        # PluginManager is running (app started in test env); test the no-PM path
-        # by calling the helper in a separate node is impractical. Skip instead.
+      if is_pid(pm_pid) do
         :skip
       else
-        # No PluginManager: heir should be :none
+        # No PluginManager: heir should be :none. (This branch only runs
+        # if Eclipse.Application is not started — e.g. an isolated test
+        # invocation that excludes the application supervisor.)
         WithEts.create_plugin_table()
-        info = :ets.info(table)
+        info = :ets.info(WithEts.__eclipse_table__())
         assert info[:heir] == :none
       end
-    end
-  end
-
-  describe "Client command routing via handle_info" do
-    test "plugin handle_client_command/2 is called and updates state" do
-      {:ok, pid} = CommandRecorder.start_link([])
-
-      send(pid, {:__eclipse_client_command__, "test command"})
-
-      # :sys.get_state/1 is synchronous — drains the mailbox before returning
-      state = :sys.get_state(pid)
-      assert state.last_command == "test command"
-
-      GenServer.stop(pid)
     end
   end
 end

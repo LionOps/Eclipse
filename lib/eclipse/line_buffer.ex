@@ -1,21 +1,25 @@
 defmodule Eclipse.LineBuffer do
   @moduledoc """
   Accumulates text from TelnetParser {:text, binary} events.
-  Splits on \\r\\n to emit Eclipse.DataUnit structs with type :line.
-  Flushes buffered text as type :prompt when IAC GA or IAC EOR is received.
+  Splits on \\r\\n to emit %Eclipse.Segment{type: :line} structs.
+  Flushes buffered text as %Eclipse.Segment{type: :prompt} when IAC GA
+  or IAC EOR is received.
 
   Decisions implemented here:
     D-03: Both raw_text and stripped_text are populated at emit time (not lazily).
-          Trigger matching (Phase 6) uses stripped_text; client output uses raw_text.
+          Trigger matching uses stripped_text; client output uses raw_text.
           ANSI stripping uses Regex.replace with a pre-compiled pattern.
+    D-16/D-17 (Phase 5.2 Plan 02): emit %Eclipse.Segment{} as the unified
+          line/prompt representation. Source defaults to :server; flags is
+          MapSet.new(); header/body are nil for line/prompt segments.
 
   ANSI scope: ~r/\\e\\[[0-9;]*m/ matches SGR codes (color/bold/reset) only.
   Broader cursor/erase codes are acceptable in stripped_text for Phase 2; a
   more comprehensive pattern can be applied in Phase 6 with real MUD output.
 
   API:
-    feed/2            — accepts text binary, returns {new_state, [%DataUnit{}]}
-    flush_as_prompt/1 — flush current buffer as a prompt unit
+    feed/2            — accepts text binary, returns {new_state, [%Eclipse.Segment{}]}
+    flush_as_prompt/1 — flush current buffer as a prompt segment
   """
 
   require Logger
@@ -34,8 +38,8 @@ defmodule Eclipse.LineBuffer do
 
   @doc """
   Feed a text binary into the buffer.
-  Emits zero or more DataUnit structs for each complete \\r\\n-terminated line.
-  Partial lines are held in state.buf for the next call.
+  Emits zero or more %Eclipse.Segment{type: :line} structs for each complete
+  \\r\\n-terminated line. Partial lines are held in state.buf for the next call.
   """
   def feed(%__MODULE__{} = state, text) when is_binary(text) do
     combined = state.buf <> text
@@ -43,17 +47,17 @@ defmodule Eclipse.LineBuffer do
   end
 
   @doc """
-  Flush the current buffer as a :prompt DataUnit.
+  Flush the current buffer as a %Eclipse.Segment{type: :prompt}.
   Called by ConnectionHandler when TelnetParser emits {:command, :ga, nil} or
   {:command, :eor, nil}.
-  Returns {new_state, []} if buffer is empty; {new_state, [%DataUnit{type: :prompt}]}
+  Returns {new_state, []} if buffer is empty; {new_state, [%Eclipse.Segment{type: :prompt}]}
   otherwise.
   """
   def flush_as_prompt(%__MODULE__{buf: ""} = state), do: {state, []}
 
   def flush_as_prompt(%__MODULE__{} = state) do
-    unit = make_data_unit(:prompt, state.buf)
-    {%{state | buf: ""}, [unit]}
+    seg = make_segment(:prompt, state.buf)
+    {%{state | buf: ""}, [seg]}
   end
 
   defp emit_lines(state, text, acc) do
@@ -78,16 +82,17 @@ defmodule Eclipse.LineBuffer do
         {%{state | buf: safe_rest}, Enum.reverse(acc)}
 
       [line, rest] ->
-        unit = make_data_unit(:line, line)
-        emit_lines(state, rest, [unit | acc])
+        seg = make_segment(:line, line)
+        emit_lines(state, rest, [seg | acc])
     end
   end
 
-  defp make_data_unit(type, raw_text) do
-    %Eclipse.DataUnit{
-      type: type,
-      raw_text: raw_text,
-      stripped_text: Regex.replace(@ansi_pattern, raw_text, "")
-    }
+  defp make_segment(type, raw_text) do
+    stripped = Regex.replace(@ansi_pattern, raw_text, "")
+
+    case type do
+      :line -> Eclipse.Segment.line(raw_text, stripped)
+      :prompt -> Eclipse.Segment.prompt(raw_text, stripped)
+    end
   end
 end

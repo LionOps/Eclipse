@@ -4,8 +4,6 @@ defmodule Eclipse.ConfigCommandTest do
   @moduletag :integration
   @moduletag :per03
 
-  alias Eclipse.TestPlugin.CommandRecorder
-
   import Mox
 
   setup :set_mox_from_context
@@ -33,30 +31,21 @@ defmodule Eclipse.ConfigCommandTest do
       transport: Eclipse.MockTransport,
       server_parser: %Eclipse.TelnetParser{},
       client_parser: %Eclipse.TelnetParser{},
-      line_buffer: %Eclipse.LineBuffer{}
+      line_buffer: %Eclipse.LineBuffer{},
+      # Plan 06 (D-20): empty chains — no middleware loaded for these tests.
+      server_chain: [],
+      client_chain: []
     }
 
     %{state: state, server_socket: server_socket, server_peer: server_peer}
   end
 
-  describe "Proxy command intercept behavior" do
-    test "proxy command is NOT forwarded to server socket",
-         %{state: state, server_peer: server_peer} do
-      Eclipse.MockTransport
-      |> expect(:setopts, fn _socket, [active: :once] -> :ok end)
-
-      result =
-        Eclipse.ConnectionHandler.handle_info(
-          {:tcp, state.client_socket, "#eclipse setmount horse\r\n"},
-          state
-        )
-
-      assert {:noreply, ^state} = result
-
-      # Timeout confirms nothing was forwarded to the server.
-      assert :gen_tcp.recv(server_peer, 0, 100) == {:error, :timeout}
-    end
-
+  describe "client→server passthrough (no middleware)" do
+    # Phase 05.2 Plan 06 + Plan 07: the historical text-prefix proxy command
+    # path was removed per Req. 2 + SEED-001. Client bytes flow through the
+    # client middleware chain (empty here) and are forwarded verbatim to the
+    # server socket. The future client→proxy command surface is an outbound
+    # GMCP Eclipse.* package (Phase 6 STR-07).
     test "regular game command IS forwarded to server socket", %{
       state: state,
       server_peer: server_peer
@@ -70,36 +59,6 @@ defmodule Eclipse.ConfigCommandTest do
       )
 
       assert {:ok, "attack rat\r\n"} = :gen_tcp.recv(server_peer, 0, 100)
-    end
-
-    test "proxy command dispatches to running plugins via PluginManager",
-         %{state: state} do
-      {pm_pid, owned} =
-        case Eclipse.PluginManager.start_link([]) do
-          {:ok, pid} -> {pid, true}
-          {:error, {:already_started, pid}} -> {pid, false}
-        end
-
-      # Start a command-recording plugin. It registers in Eclipse.PluginRegistry
-      # via handle_continue, so PluginManager.dispatch_command reaches it.
-      {:ok, plugin_pid} = CommandRecorder.start_link([])
-
-      on_exit(fn ->
-        if Process.alive?(plugin_pid), do: GenServer.stop(plugin_pid)
-        if owned and Process.alive?(pm_pid), do: GenServer.stop(pm_pid)
-      end)
-
-      Eclipse.MockTransport
-      |> expect(:setopts, fn _socket, [active: :once] -> :ok end)
-
-      Eclipse.ConnectionHandler.handle_info(
-        {:tcp, state.client_socket, "#eclipse setmount horse\r\n"},
-        state
-      )
-
-      # Drain the plugin's mailbox synchronously before reading state.
-      plugin_state = :sys.get_state(plugin_pid)
-      assert plugin_state.last_command == "#eclipse setmount horse"
     end
   end
 end
