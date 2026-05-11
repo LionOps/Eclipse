@@ -64,6 +64,29 @@ defmodule Eclipse.ConnectionHandler do
     {:ok, :proc_lib.spawn_link(__MODULE__, :init, [{ref, transport, opts}])}
   end
 
+  @doc """
+  Raw proxy injection per D-10/D-11. Encodes the segment and writes to the
+  appropriate socket WITHOUT running through the middleware chain.
+
+  Routing:
+    * `seg.source == :server` → write to client socket (proxy → client)
+    * `seg.source == :client` → write to server socket (proxy → MUD)
+
+  Phase 6 — single proxy-injection primitive used by `Eclipse.Plugins.Ping`
+  (D-12) and any future `Eclipse.*` GMCP command handler. Cross-plugin
+  coordination via PubSub events (Phase 7).
+
+  Implementation: `send/2` to a dead pid is a no-op in BEAM (T-06-01 accept) —
+  the message is silently dropped. `send/2` is asynchronous, so this returns
+  `:ok` immediately; the actual encode + socket write happens in the conn
+  pid's `handle_info({:inject, seg}, state)` clause.
+  """
+  @spec inject(pid(), Eclipse.Segment.t()) :: :ok
+  def inject(conn_pid, %Eclipse.Segment{} = seg) when is_pid(conn_pid) do
+    send(conn_pid, {:inject, seg})
+    :ok
+  end
+
   # Called by proc_lib — NOT by GenServer machinery.
   # Safe to call :ranch.handshake/1 here (no GenServer init deadlock).
   # @impl true suppresses the "callback not annotated" warning; init/1 is defined by
@@ -97,8 +120,29 @@ defmodule Eclipse.ConnectionHandler do
           # we receive `{:chain_changed, :server | :client}` and refresh the
           # appropriate cached chain. Process.whereis guard rationale: in tests
           # PluginRegistry may not be running.
+          #
+          # CR-01: register FIRST, then proactively self-send chain-refresh
+          # messages, then read the cached chain. This is race-free under all
+          # interleavings:
+          #
+          #   * If a rebuild fires AFTER Registry.register, the broadcast
+          #     reaches our mailbox; the next handle_info cycle picks it up.
+          #   * If a rebuild fires BEFORE the read, the read sees the post-
+          #     rebuild state, and the proactive self-send only causes one
+          #     redundant (idempotent) refresh.
+          #   * If a rebuild interleaves between the read and enter_loop,
+          #     it lands in the mailbox and is processed before any segment
+          #     traffic.
+          #
+          # The previous order (register, then read with no proactive send)
+          # left a narrow window where a rebuild that landed AFTER the read
+          # but whose broadcast ENUMERATED THIS PID before Registry.register
+          # committed could be dropped — leaving the cache stale with a dead
+          # middleware module pid. The proactive self-sends close that hole.
           if Process.whereis(Eclipse.PluginRegistry) do
             Registry.register(Eclipse.PluginRegistry, :middleware_chain_changed, nil)
+            send(self(), {:chain_changed, :server})
+            send(self(), {:chain_changed, :client})
           end
 
           # D-20: Cache the chains at init time. Each chain is the sorted
@@ -113,10 +157,17 @@ defmodule Eclipse.ConnectionHandler do
             server_socket: server_socket,
             transport: transport,
             server_parser: %Eclipse.TelnetParser{},
-            # Phase 3 placeholder: client_parser will handle client→server telnet negotiation.
-            # Initialized here so terminate/2 can close its zlib context unconditionally.
+            # Phase 6 Plan 06 Task 2 NOW USES this previously-placeholder field
+            # to feed client-direction telnet bytes through TelnetParser before
+            # LineBuffer + GmcpParser dispatch.
             client_parser: %Eclipse.TelnetParser{},
             line_buffer: %Eclipse.LineBuffer{},
+            # Phase 6 D-06 — client-direction LineBuffer in :client mode splits
+            # client bytes on `\n` or `\r\n` and emits one
+            # %Segment{type: :line, source: :client, terminator: ...} per
+            # complete command so aliases (Phase 6 STR-06) can match against
+            # complete commands rather than raw byte chunks.
+            client_line_buffer: %Eclipse.LineBuffer{source: :client},
             server_chain: server_chain,
             client_chain: client_chain
           }
@@ -184,40 +235,42 @@ defmodule Eclipse.ConnectionHandler do
   end
 
   # Client → Server: data arriving from the MUD client (e.g., Mudlet).
-  # Plan 06 (Req. 2 + SEED-001): no text-prefix proxy command interception. The
-  # client bytes are wrapped in a `%Eclipse.Segment{type: :line, source: :client}`
-  # and walked through the cached client chain (typically empty in 5.2).
-  # Forward iff `Eclipse.Segment.gagged?/1` is false (Req. 6).
   #
-  # Bytes are forwarded verbatim — Mudlet sends CRLF, so no re-terminator logic
-  # is needed on the client direction. The future client→proxy command surface
-  # is an outbound GMCP `Eclipse.*` package (Phase 6 STR-07).
+  # Phase 6 Plan 06 Task 2 (BLOCKER #3 lift from Plan 07): client bytes flow
+  # through state.client_parser FIRST (Eclipse.TelnetParser feeds the same FSM
+  # the server-direction path uses). process_client_events/2 reduces the emitted
+  # events into segments — `:text` events feed state.client_line_buffer (D-06)
+  # and emit `:line` segments; `:subneg @gmcp` events feed Eclipse.GmcpParser
+  # with a `source: :client` override (D-08) and emit `:gmcp` segments. All
+  # other telnet events are logged at debug level (M-4 — REVIEWS) and dropped.
+  #
+  # Both segment kinds flow through state.client_chain (Plan 04A's bidirectional
+  # dispatcher). Non-gagged segments encode via Segment.encode/1 and write to
+  # state.server_socket. The LineBuffer holds partial-line bytes until the next
+  # `\n` or `\r\n` — deliberate semantic change vs 5.2 so aliases (STR-06) see
+  # complete commands.
   def handle_info({:tcp, socket, data}, %{client_socket: socket} = state) do
-    # Use the canonical constructor rather than inline struct construction —
-    # `Eclipse.Segment.line/3` carries `@dialyzer {:no_contracts}` so the
-    # opaque `MapSet.new()` flag set passes static analysis. Inline
-    # construction here bypassed that suppression and triggered a
-    # call_without_opaque warning at the `Chain.run/2` call site.
-    seg = Eclipse.Segment.line(data, data, :client)
-    new_seg = Chain.run(state.client_chain, seg)
+    case Eclipse.TelnetParser.feed(state.client_parser, data) do
+      {:error, :decompression_bomb, new_client_parser} ->
+        # Client-direction MCCP2 not expected; treat as fatal (T-06-05 mitigate).
+        Logger.warning("Eclipse: client-direction decompression bomb, shutting down")
+        {:stop, :decompression_bomb, %{state | client_parser: new_client_parser}}
 
-    out_bytes =
-      if Eclipse.Segment.gagged?(new_seg) do
-        <<>>
-      else
-        # raw_text is the on-the-wire form for client commands (no CRLF re-terminator
-        # — Mudlet supplies it).
-        new_seg.raw_text || <<>>
-      end
+      {new_client_parser, events} ->
+        {new_client_lb, segments, raw_passthrough_bytes} = process_client_events(events, state)
+        out_bytes = run_client_chain_and_emit(segments, raw_passthrough_bytes, state.client_chain)
 
-    case send_if_nonempty(:gen_tcp, state.server_socket, out_bytes) do
-      :ok ->
-        :ok = state.transport.setopts(socket, active: :once)
-        {:noreply, state}
+        case send_if_nonempty(:gen_tcp, state.server_socket, out_bytes) do
+          :ok ->
+            :ok = state.transport.setopts(socket, active: :once)
 
-      {:error, reason} ->
-        Logger.warning("Eclipse: server send failed — #{inspect(reason)}, shutting down")
-        {:stop, reason, state}
+            {:noreply,
+             %{state | client_parser: new_client_parser, client_line_buffer: new_client_lb}}
+
+          {:error, reason} ->
+            Logger.warning("Eclipse: server send failed — #{inspect(reason)}, shutting down")
+            {:stop, reason, state}
+        end
     end
   end
 
@@ -241,6 +294,48 @@ defmodule Eclipse.ConnectionHandler do
 
   def handle_info({:chain_changed, :client}, state) do
     {:noreply, %{state | client_chain: fetch_chain(:client)}}
+  end
+
+  # Phase 6 D-10 / D-11 — proxy-injection raw write path. Bypasses both
+  # server_chain and client_chain entirely. Cross-plugin coordination via
+  # PubSub (Phase 7), not chain re-entry.
+
+  # server-direction segment = client-bound (proxy → client write).
+  # encode_with_terminator/1 handles :prompt re-emission of IAC GA / IAC EOR
+  # and :line per-segment terminator (L-4 — delegates to Segment.encode/1).
+  def handle_info({:inject, %Eclipse.Segment{source: :server} = seg}, state) do
+    bytes = encode_with_terminator(seg)
+
+    case send_if_nonempty(state.transport, state.client_socket, bytes) do
+      :ok ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Eclipse: inject (server-bound) send failed — #{inspect(reason)}, shutting down"
+        )
+
+        {:stop, reason, state}
+    end
+  end
+
+  # client-direction segment = server-bound (proxy → MUD write).
+  # Segment.encode/1 honors :terminator on :line segments (D-07) so client-direction
+  # injected commands round-trip the user's chosen terminator (typically `\n`).
+  def handle_info({:inject, %Eclipse.Segment{source: :client} = seg}, state) do
+    bytes = Eclipse.Segment.encode(seg)
+
+    case send_if_nonempty(:gen_tcp, state.server_socket, bytes) do
+      :ok ->
+        {:noreply, state}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Eclipse: inject (client-bound) send failed — #{inspect(reason)}, shutting down"
+        )
+
+        {:stop, reason, state}
+    end
   end
 
   # Close both sockets and zlib contexts on shutdown.
@@ -301,11 +396,28 @@ defmodule Eclipse.ConnectionHandler do
     end)
   end
 
-  # Pitfall 9: prompt segments must be re-terminated on the wire. The parser
-  # observed either IAC GA (0xF9) or IAC EOR (0xEF) — that choice is preserved
-  # on the segment via the `:eor` advisory flag (D-18 leaves flags open). Line
-  # segments use Eclipse.Segment.encode/1 which appends CRLF per RFC 854; gmcp
-  # segments use the same helper which wraps IAC SB GMCP ... IAC SE.
+  # Phase 6 Plan 06 Task 1 — client-direction analogue of run_chain_and_emit/3.
+  # Each complete-command segment runs through the chain; non-gagged segments
+  # encode via Segment.encode/1 (which honors per-segment :terminator).
+  #
+  # raw_passthrough_bytes carries client-emitted telnet negotiation bytes
+  # (IAC WILL/WONT/DO/DONT, unknown subnegs) that must reach the MUD verbatim.
+  # The accumulator starts with these bytes so they precede any segment-encoded
+  # output in the resulting wire stream.
+  defp run_client_chain_and_emit(segments, raw_passthrough_bytes, chain) do
+    Enum.reduce(segments, raw_passthrough_bytes, fn seg, acc ->
+      new_seg = Chain.run(chain, seg)
+
+      if Eclipse.Segment.gagged?(new_seg) do
+        acc
+      else
+        acc <> Eclipse.Segment.encode(new_seg)
+      end
+    end)
+  end
+
+  # Pitfall 9: prompt segments must be re-terminated on the wire — IAC GA (0xF9) or
+  # IAC EOR (0xEF) per the parser's :eor advisory flag.
   defp encode_with_terminator(%Eclipse.Segment{type: :prompt} = seg) do
     terminator =
       if MapSet.member?(seg.flags, :eor) do
@@ -319,6 +431,16 @@ defmodule Eclipse.ConnectionHandler do
     Eclipse.Segment.encode(seg) <> terminator
   end
 
+  # L-4 (REVIEWS): :line segments delegate to Segment.encode/1 which honors the
+  # per-segment :terminator field (Plan 02 contract). Previously this clause did
+  # not exist explicitly and relied on the catch-all below; making it explicit
+  # documents that injected :line segments honor their terminator at the call site.
+  defp encode_with_terminator(%Eclipse.Segment{type: :line} = seg),
+    do: Eclipse.Segment.encode(seg)
+
+  # Catch-all: :gmcp segments wrap IAC SB GMCP ... IAC SE via Segment.encode/1; any
+  # future segment kinds added to the Segment struct should grow their own clause
+  # above if they need post-encode terminator handling.
   defp encode_with_terminator(%Eclipse.Segment{} = seg), do: Eclipse.Segment.encode(seg)
 
   # Avoid sending empty binaries to the socket — some transports treat <<>> as a no-op
@@ -347,18 +469,14 @@ defmodule Eclipse.ConnectionHandler do
           case event do
             {:text, text} ->
               {new_lb, new_segments} = Eclipse.LineBuffer.feed(lb, text)
-
-              # If LineBuffer emitted no complete lines (partial line held in buffer),
-              # forward the original `text` bytes verbatim so the client still sees
-              # streaming output. When complete lines come, they flow through the chain
-              # via segs_acc and contribute their own bytes there — no double-emit.
-              raw_bytes =
-                if new_segments == [] do
-                  raw_bytes <> text
-                else
-                  raw_bytes
-                end
-
+              # Bytes flow exclusively via segments. LineBuffer holds partial-line
+              # bytes until \r\n, IAC GA, or IAC EOR arrives, then emits a :line
+              # or :prompt segment that the chain runner re-encodes onto
+              # client_bytes. The previous "raw-pass partial bytes" branch caused
+              # double emission: the partial bytes were forwarded immediately AND
+              # later included in the prompt/line segment when the terminator
+              # arrived. (Live regression: Aetolia's "What is your password? " +
+              # IAC GA appeared twice in Mudlet.)
               {new_lb, [new_segments | segs_acc], server_bytes, raw_bytes}
 
             {:command, :ga, nil} ->
@@ -416,12 +534,19 @@ defmodule Eclipse.ConnectionHandler do
             {:command, :dont, opt} ->
               {lb, segs_acc, server_bytes, raw_bytes <> encode_command(@cmd_dont, opt)}
 
-            {:command, _cmd, _opt} ->
+            {:command, cmd, opt} ->
               # Unknown command — cannot re-encode without the original byte value; drop.
               # This is the only deliberately-information-losing path in
               # process_server_events/2; making it the sole inline arm makes
               # the loss visible. (See D-22 — the four known-command arms now
-              # use encode_command/2; this fall-through stays bare.)
+              # use encode_command/2; this fall-through stays bare.) IN-01:
+              # log at debug level (mirrors the M-4 client-side pattern in
+              # process_client_events/2) so plugin authors see unknown
+              # server-direction commands during development.
+              Logger.debug(
+                "eclipse: dropping unknown server-direction command #{inspect(cmd)} #{inspect(opt)}"
+              )
+
               {lb, segs_acc, server_bytes, raw_bytes}
 
             {:subneg, @gmcp, payload} ->
@@ -440,7 +565,12 @@ defmodule Eclipse.ConnectionHandler do
               {lb, segs_acc, server_bytes, raw_bytes}
 
             {:subneg, opt, payload} ->
-              encoded = <<@iac, @sb, opt>> <> payload <> <<@iac, @se>>
+              # ME-04 — RFC 855 §3: escape literal IAC bytes inside the
+              # subneg payload so an embedded 0xFF doesn't prematurely
+              # terminate the subneg on the wire.
+              encoded =
+                <<@iac, @sb, opt>> <> Eclipse.Segment.escape_iac(payload) <> <<@iac, @se>>
+
               {lb, segs_acc, server_bytes, raw_bytes <> encoded}
           end
         end
@@ -460,4 +590,104 @@ defmodule Eclipse.ConnectionHandler do
   defp encode_command(cmd, opt) when is_integer(cmd) and is_integer(opt) do
     <<@iac, cmd, opt>>
   end
+
+  # Phase 6 Plan 06 Task 2 (BLOCKER #3 lift from Plan 07) — process events
+  # emitted by TelnetParser.feed/2 for the CLIENT direction. Mirrors
+  # process_server_events/2 on a smaller scale; v1 only handles `:text` (line
+  # buffering for `@eclipse_alias` complete-command match material) and `:subneg @gmcp`
+  # (client-emitted Eclipse.* GMCP packages dispatched via the bidirectional
+  # TriggerDispatcher with source: :client).
+  #
+  # Returns {new_line_buffer, [%Eclipse.Segment{}]}. There is NO server_bytes
+  # or raw_passthrough_bytes accumulator on the client direction — the
+  # LineBuffer holds partial-lines per D-06 (deliberate behavioral change vs
+  # 5.2 — aliases need complete commands).
+  defp process_client_events(events, state) do
+    # WR-06: prepend-then-reverse to avoid O(N^2) list concatenation when a
+    # client packet carries many lines (Mudlet often buffers multiple commands
+    # into a single TCP write). Mirrors the server-direction strategy in
+    # process_server_events/2 (segs_acc is a list of LISTS reversed + concat'd
+    # at the end). Here we keep a single flat reversed list because both
+    # branches that emit segments do so in well-defined per-event order.
+    #
+    # raw_passthrough_bytes carries telnet negotiation bytes that must reach
+    # the MUD verbatim (IAC WILL/WONT/DO/DONT, unknown subnegs). Without this
+    # accumulator the client's negotiation responses (IAC DO GMCP, IAC DO ECHO,
+    # IAC WILL TTYPE, etc.) never reach the server, leaving the MUD in a
+    # half-open negotiation state. MCCP2 is intercepted — the proxy never
+    # forwards client-side compression negotiation to either direction.
+    {final_lb, segs_acc, raw_bytes} =
+      Enum.reduce(events, {state.client_line_buffer, [], <<>>}, fn event, {lb, segs, raw} ->
+        case event do
+          {:text, text} ->
+            {new_lb, new_segs} = Eclipse.LineBuffer.feed(lb, text)
+            # new_segs is already in emit order; reverse-prepend each onto
+            # the accumulator so the final Enum.reverse restores order.
+            {new_lb, Enum.reduce(new_segs, segs, fn s, acc -> [s | acc] end), raw}
+
+          {:subneg, @gmcp, payload} ->
+            # GMCP — parse with source: :client override (D-08). The parser
+            # defaults to source: :server; client-emitted Eclipse.* packages
+            # must dispatch through the client-direction trigger buckets.
+            # T-06-06 mitigation: the override is unconditional — there is no
+            # path for a client-direction GMCP segment to leak into the
+            # server-direction chain.
+            %Eclipse.Segment{} = gmcp_seg = Eclipse.GmcpParser.parse(payload)
+            client_gmcp = %{gmcp_seg | source: :client}
+            {lb, [client_gmcp | segs], raw}
+
+          {:command, :will, @mccp2} ->
+            # MCCP2 exception: proxy intercepts compression negotiation. The
+            # client should never see/initiate MCCP2 since the proxy's TelnetParser
+            # owns the zlib context. Drop with a debug log.
+            Logger.debug("eclipse: dropping client-direction IAC WILL MCCP2 (proxy-intercepted)")
+            {lb, segs, raw}
+
+          {:command, :do, @mccp2} ->
+            Logger.debug("eclipse: dropping client-direction IAC DO MCCP2 (proxy-intercepted)")
+            {lb, segs, raw}
+
+          {:command, cmd, opt} when cmd in [:will, :wont, :do, :dont] and is_integer(opt) ->
+            # Forward the client's negotiation response to the MUD. Without
+            # this branch, IAC DO GMCP / IAC DO ECHO / IAC WILL TTYPE / etc.
+            # never reach the server — the MUD thinks the client never
+            # confirmed the option. (Live regression: Aetolia's GMCP feed was
+            # silent because Mudlet's IAC DO GMCP was being dropped here.)
+            {lb, segs, raw <> encode_command(command_byte(cmd), opt)}
+
+          {:subneg, opt, payload} when is_integer(opt) and is_binary(payload) ->
+            # Forward unknown subnegotiations verbatim (TTYPE response, NAWS,
+            # MSDP, MSP, etc.). The proxy is transparent for any subneg it
+            # doesn't specifically intercept (GMCP — handled above; MCCP2 —
+            # not expected from client direction).
+            # ME-04 — RFC 855 §3: escape literal IAC bytes in the payload.
+            encoded =
+              <<@iac, @sb, opt>> <> Eclipse.Segment.escape_iac(payload) <> <<@iac, @se>>
+
+            {lb, segs, raw <> encoded}
+
+          {:command, ga_or_eor, nil} when ga_or_eor in [:ga, :eor] ->
+            # IAC GA / IAC EOR are server→client prompt-end signals. A client
+            # sending them is unusual; drop with a debug log rather than
+            # forwarding (would confuse the MUD's own prompt logic).
+            Logger.debug("eclipse: dropping client-direction prompt signal: #{inspect(event)}")
+
+            {lb, segs, raw}
+
+          _ ->
+            Logger.debug("eclipse: dropping unknown client-direction event: #{inspect(event)}")
+            {lb, segs, raw}
+        end
+      end)
+
+    {final_lb, Enum.reverse(segs_acc), raw_bytes}
+  end
+
+  # Inverse of TelnetParser's command tag → byte mapping. Used by
+  # process_client_events/2 when forwarding the client's negotiation
+  # responses to the MUD via raw_passthrough_bytes.
+  defp command_byte(:will), do: @will
+  defp command_byte(:wont), do: @wont
+  defp command_byte(:do), do: @cmd_do
+  defp command_byte(:dont), do: @cmd_dont
 end

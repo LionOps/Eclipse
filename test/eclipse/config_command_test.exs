@@ -32,6 +32,8 @@ defmodule Eclipse.ConfigCommandTest do
       server_parser: %Eclipse.TelnetParser{},
       client_parser: %Eclipse.TelnetParser{},
       line_buffer: %Eclipse.LineBuffer{},
+      # Phase 6 D-06 — client-direction LineBuffer in :client mode (Plan 06 Task 1).
+      client_line_buffer: %Eclipse.LineBuffer{source: :client},
       # Plan 06 (D-20): empty chains — no middleware loaded for these tests.
       server_chain: [],
       client_chain: []

@@ -1,0 +1,692 @@
+# Phase 6 Plan 05 — STR-08 Req 7 (@pattern named-fragment substitution).
+# Wave 0 RED scaffold (Plan 01) un-skipped now that Plan 05 has landed the
+# @pattern macro with fixed-point string-substitution on raw regex source
+# pre-Regex.compile!/2.
+#
+# 260505-itv amendment: migrated to positional-flag DSL surface.
+# effect:/direction:/@eclipse_alias keyword forms replaced with positional
+# atom flags on oc_match/oc_then/oc_then_maybe macros. New tests added for
+# all positional-flag shapes.
+#
+# 260505-itw amendment: macro entry points renamed to oc_-prefixed names
+# (oc_match / oc_then / oc_then_maybe) per the project oc-prefix DSL
+# convention.
+defmodule Eclipse.PatternMacroTest do
+  use ExUnit.Case, async: false
+
+  @moduletag :pattern_macro
+
+  # HI-02 — chain skeletons live in `:eclipse_chain_skeletons` ETS, not GS
+  # state. Helper returns the same `{{owner_pid, chain_id}, chain}` shape the
+  # tests' LHS patterns expect, so call sites swap `Enum.find(state.chain_skeletons, ...)`
+  # for `chain_skeleton(pid, :id)` with no LHS change.
+  defp chain_skeleton(owner_pid, chain_id) do
+    case :ets.lookup(:eclipse_chain_skeletons, {owner_pid, chain_id}) do
+      [{{^owner_pid, ^chain_id}, chain}] -> {{owner_pid, chain_id}, chain}
+      [] -> nil
+    end
+  end
+
+  describe "Req. 7 — (?&name) substitution" do
+    test "match decorations referencing (?&target) compile to regexes equivalent to manual inline substitution" do
+      # Patterns referencing (?&name) must be provided as STRINGS (not ~r/.../
+      # sigils) because PCRE rejects "reference to non-existent subpattern"
+      # at sigil-expansion time, before our @pattern substitution runs.
+      Code.eval_string(~S"""
+      defmodule Eclipse.TestPlugin.PatternEquiv do
+        use Eclipse.Plugin, name: :pattern_equiv, deps: []
+        @pattern target: ~r/[A-Za-z]+/
+        oc_match {:line, "^You see (?&target) here\\.$"}
+        def on_see(_, _, _, state), do: {:ok, state}
+        oc_match {:line, "^You hit (?&target) for \\d+ damage\\.$"}
+        def on_hit(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      # Both chain registrations exist; their step patterns are the substituted regexes.
+      assert function_exported?(Eclipse.TestPlugin.PatternEquiv, :__eclipse_register_chains__, 0)
+      assert function_exported?(Eclipse.TestPlugin.PatternEquiv, :on_see, 4)
+      assert function_exported?(Eclipse.TestPlugin.PatternEquiv, :on_hit, 4)
+
+      # IN-08: assert the substituted regex SOURCE on the chain skeleton's
+      # first step. function_exported? alone is insufficient — a bug in
+      # substitute_one!/4 that left the (?&target) placeholder in place
+      # would silently pass the export checks (the unresolved placeholder
+      # is itself valid PCRE syntax, just referencing a nonexistent group
+      # at runtime). Driving the plugin through GenServer.start_link/1
+      # invokes its init/1 which calls __eclipse_register_chains__/0 and
+      # writes the (already-substituted) skeletons into TriggerDispatcher.
+      # We then inspect the compiled pattern source via Regex.source/1.
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PatternEquiv, [])
+
+      on_see_chain =
+        case chain_skeleton(pid, :on_see) do
+          {{^pid, :on_see}, chain} -> chain
+          nil -> nil
+        end
+
+      assert on_see_chain, "expected an :on_see chain skeleton owned by #{inspect(pid)}"
+      [step | _] = on_see_chain.steps
+      assert %Regex{} = step.pattern
+      assert Regex.source(step.pattern) == "^You see [A-Za-z]+ here\\.$"
+
+      # Stop the plugin to clean up its chain skeletons via the dispatcher's
+      # :DOWN handler before we purge the module.
+      GenServer.stop(pid, :normal)
+    after
+      :code.purge(Eclipse.TestPlugin.PatternEquiv)
+      :code.delete(Eclipse.TestPlugin.PatternEquiv)
+    end
+
+    test "(?&unknown_name) raises a clear CompileError when no matching @pattern is in scope" do
+      assert_raise CompileError, ~r/unknown @pattern :nonexistent/, fn ->
+        Code.eval_string(~S"""
+        defmodule Eclipse.TestPlugin.PatternUnknown do
+          use Eclipse.Plugin, name: :pattern_unknown, deps: []
+          oc_match {:line, "^You see (?&nonexistent) here\\.$"}
+          def on_see(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PatternUnknown)
+      :code.delete(Eclipse.TestPlugin.PatternUnknown)
+    end
+  end
+
+  describe "@pattern compile-time validation (Pitfalls 2-4)" do
+    test "@pattern declared with regex modifiers (~r/.../i) raises CompileError (Pitfall 2 / A5)" do
+      assert_raise CompileError, ~r/regex modifiers.*not supported/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.PatternModifier do
+          use Eclipse.Plugin, name: :pattern_modifier, deps: []
+          @pattern target: ~r/[A-Za-z]+/i
+          oc_match {:line, ~r/^x$/}
+          def on_x(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PatternModifier)
+      :code.delete(Eclipse.TestPlugin.PatternModifier)
+    end
+
+    test "@pattern source containing named groups (?<name>...) raises CompileError with the L-2 message (Pitfall 4 / A6)" do
+      assert_raise CompileError,
+                   ~r/named capture groups.*Use non-capturing groups/,
+                   fn ->
+                     Code.eval_string(~S"""
+                     defmodule Eclipse.TestPlugin.PatternNamedGroup do
+                       use Eclipse.Plugin, name: :pattern_named_group, deps: []
+                       @pattern target: ~r/(?<x>\d+)/
+                       oc_match {:line, ~r/^x$/}
+                       def on_x(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.PatternNamedGroup)
+      :code.delete(Eclipse.TestPlugin.PatternNamedGroup)
+    end
+
+    test "@pattern substitution depth cap raises CompileError on a 9-link forward chain (Pitfall 3)" do
+      # @pattern values MAY be raw strings (required when the value's own source
+      # contains (?&name) references, since the ~r/.../ sigil compiles eagerly
+      # and PCRE rejects forward references). A 9-link forward chain
+      # p1→p2→p3→...→p9→leaf forces 9 substitution iterations because each
+      # iteration eliminates one name and re-introduces the next via the
+      # substituted value. With the depth cap at 8, the cap fires on iteration
+      # 9 before the chain fully resolves.
+      #
+      # This guards against (a) accidentally long chains that explode regex
+      # source size and (b) future bugs where a hand-crafted @pattern registry
+      # (e.g. via Eclipse.Triggers.register_chain/1 with raw step patterns)
+      # introduces a true cycle.
+      assert_raise CompileError,
+                   ~r/cyclic @pattern reference detected after 8 substitution iterations/,
+                   fn ->
+                     Code.eval_string(~S"""
+                     defmodule Eclipse.TestPlugin.PatternCyclic do
+                       use Eclipse.Plugin, name: :pattern_cyclic, deps: []
+                       @pattern leaf: ~r/x/
+                       @pattern p9: "(?&leaf)"
+                       @pattern p8: "(?&p9)"
+                       @pattern p7: "(?&p8)"
+                       @pattern p6: "(?&p7)"
+                       @pattern p5: "(?&p6)"
+                       @pattern p4: "(?&p5)"
+                       @pattern p3: "(?&p4)"
+                       @pattern p2: "(?&p3)"
+                       @pattern p1: "(?&p2)"
+                       oc_match {:line, "^(?&p1)$"}
+                       def on_x(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.PatternCyclic)
+      :code.delete(Eclipse.TestPlugin.PatternCyclic)
+    end
+
+    test "duplicate @pattern names within a module raise CompileError (gemini suggestion — collision detection)" do
+      assert_raise CompileError, ~r/declared multiple times/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.PatternDuplicate do
+          use Eclipse.Plugin, name: :pattern_duplicate, deps: []
+          @pattern foo: ~r/a/
+          @pattern foo: ~r/b/
+          oc_match {:line, ~r/^x$/}
+          def on_x(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PatternDuplicate)
+      :code.delete(Eclipse.TestPlugin.PatternDuplicate)
+    end
+  end
+
+  describe "@pattern + nested references" do
+    test "pattern a referencing pattern b referencing literal regex resolves to fully-substituted regex via fixed-point iteration" do
+      # Patterns whose own source contains (?&name) references MUST be raw
+      # strings — the ~r/.../ sigil compiles eagerly and PCRE rejects forward
+      # references at sigil-expansion time. The macro substitutes string
+      # @pattern values and string match/then patterns at compile time before
+      # Regex.compile!/2.
+      Code.eval_string(~S"""
+      defmodule Eclipse.TestPlugin.PatternNested do
+        use Eclipse.Plugin, name: :pattern_nested, deps: []
+        @pattern leaf: ~r/[A-Z]+/
+        @pattern wrapper: "(?&leaf)\\d"
+        oc_match {:line, "^prefix (?&wrapper) suffix$"}
+        def on_x(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.PatternNested, :__eclipse_register_chains__, 0)
+    after
+      :code.purge(Eclipse.TestPlugin.PatternNested)
+      :code.delete(Eclipse.TestPlugin.PatternNested)
+    end
+  end
+
+  describe "BLOCKER #2 + H-1 — interleaving acceptance" do
+    test "match → then_maybe → then declaration order produces chain steps in THAT order" do
+      # The bare-macro line capture ensures within-group cross-kind
+      # interleaving is preserved. Build the module and inspect the chain
+      # skeleton's :steps field via the dispatcher's chain_skeletons GS state.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.InterleaveOrder do
+        use Eclipse.Plugin, name: :interleave_order, deps: []
+        oc_match {:line, ~r/^A$/}
+        oc_then_maybe {:line, ~r/^B$/}
+        oc_then {:line, ~r/^C$/}
+        def on_abc(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      # Start the plugin so its init/1 registers the chain.
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.InterleaveOrder, [])
+
+      try do
+        {{^pid, :on_abc}, chain} = chain_skeleton(pid, :on_abc)
+
+        kinds = Enum.map(chain.steps, fn step -> step.kind end)
+        assert kinds == [:match, :then_maybe, :then]
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.InterleaveOrder)
+      :code.delete(Eclipse.TestPlugin.InterleaveOrder)
+    end
+
+    test "match → then → then_maybe declaration order ALSO preserves order" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.InterleaveOrderRev do
+        use Eclipse.Plugin, name: :interleave_order_rev, deps: []
+        oc_match {:line, ~r/^A$/}
+        oc_then {:line, ~r/^B$/}
+        oc_then_maybe {:line, ~r/^C$/}
+        def on_abc(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.InterleaveOrderRev, [])
+
+      try do
+        {{^pid, :on_abc}, chain} = chain_skeleton(pid, :on_abc)
+
+        kinds = Enum.map(chain.steps, fn step -> step.kind end)
+        assert kinds == [:match, :then, :then_maybe]
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.InterleaveOrderRev)
+      :code.delete(Eclipse.TestPlugin.InterleaveOrderRev)
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Positional-flag DSL surface (260505-itv amendment)
+  # ---------------------------------------------------------------------------
+  # The new decorator surface uses positional atom flags on match/then/then_maybe:
+  #
+  #   match SPEC [, :server | :client] [, :gag | :replace | :conditional] [, VALUE | do BODY end]
+  #   then  SPEC [, :conditional]
+  #   then_maybe SPEC
+  #
+  # effect:/direction:/id: remain as keyword modifiers inside the SPEC tuple.
+  # @eclipse_alias retires — folded into `match SPEC, :client, ...`.
+
+  describe "positional-flag DSL — :gag" do
+    test "match SPEC, :gag registers a length-1 chain with effect :gag" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.PosGag do
+        use Eclipse.Plugin, name: :pos_gag, deps: []
+        oc_match {:line, ~r/^spam$/}, :gag
+        def on_spam(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosGag, [])
+
+      try do
+        {{^pid, :on_spam}, chain} = chain_skeleton(pid, :on_spam)
+
+        assert chain.effect == :gag
+        assert chain.step_count == 1
+        assert chain.direction == :server
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosGag)
+      :code.delete(Eclipse.TestPlugin.PosGag)
+    end
+  end
+
+  describe "positional-flag DSL — :replace with literal value" do
+    test "match SPEC, :replace, \"literal\" registers {:replace, fn} whose closure returns literal verbatim" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.PosReplaceLiteral do
+        use Eclipse.Plugin, name: :pos_replace_literal, deps: []
+        oc_match {:line, ~r/^hello$/}, :replace, "HELLO WORLD"
+        def on_hello(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosReplaceLiteral, [])
+
+      try do
+        {{^pid, :on_hello}, chain} = chain_skeleton(pid, :on_hello)
+
+        assert match?({:replace, _}, chain.effect)
+        {:replace, fun} = chain.effect
+        assert is_function(fun, 2)
+        # The closure must return the literal string regardless of captures/seg
+        assert fun.(%{}, nil) == "HELLO WORLD"
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosReplaceLiteral)
+      :code.delete(Eclipse.TestPlugin.PosReplaceLiteral)
+    end
+  end
+
+  describe "positional-flag DSL — :replace with do-block" do
+    test "match SPEC, :replace do BODY end — do-block form; closure executes with captures/seg bindings" do
+      Code.eval_string(~S"""
+      defmodule Eclipse.TestPlugin.PosReplaceBlock do
+        use Eclipse.Plugin, name: :pos_replace_block, deps: []
+        oc_match {:line, ~r/^x: (?<x>\d+)$/}, :replace do
+          "result: #{var!(captures)[:x]}"
+        end
+        def on_x(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosReplaceBlock, [])
+
+      try do
+        {{^pid, :on_x}, chain} = chain_skeleton(pid, :on_x)
+
+        assert match?({:replace, _}, chain.effect)
+        {:replace, fun} = chain.effect
+        assert is_function(fun, 2)
+        # The closure uses captures[:x] from the captures map
+        assert fun.(%{x: "42"}, nil) == "result: 42"
+        assert fun.(%{x: "7"}, nil) == "result: 7"
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosReplaceBlock)
+      :code.delete(Eclipse.TestPlugin.PosReplaceBlock)
+    end
+  end
+
+  describe "positional-flag DSL — :client direction override" do
+    test "match SPEC, :client registers chain with direction :client" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.PosClient do
+        use Eclipse.Plugin, name: :pos_client, deps: []
+        oc_match {:line, ~r/^kk$/}, :client
+        def on_kk(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosClient, [])
+
+      try do
+        {{^pid, :on_kk}, chain} = chain_skeleton(pid, :on_kk)
+
+        assert chain.direction == :client
+        assert chain.step_count == 1
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosClient)
+      :code.delete(Eclipse.TestPlugin.PosClient)
+    end
+
+    test "match SPEC, :client, :replace, \"literal\" — direction + effect combined" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.PosClientReplace do
+        use Eclipse.Plugin, name: :pos_client_replace, deps: []
+        oc_match {:line, ~r/^kk$/}, :client, :replace, "kick orc"
+        def on_kk(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosClientReplace, [])
+
+      try do
+        {{^pid, :on_kk}, chain} = chain_skeleton(pid, :on_kk)
+
+        assert chain.direction == :client
+        assert match?({:replace, _}, chain.effect)
+        {:replace, fun} = chain.effect
+        assert fun.(%{}, nil) == "kick orc"
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosClientReplace)
+      :code.delete(Eclipse.TestPlugin.PosClientReplace)
+    end
+
+    test "match SPEC, :client, :gag — client direction + gag" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.PosClientGag do
+        use Eclipse.Plugin, name: :pos_client_gag, deps: []
+        oc_match {:gmcp, "Eclipse.Ping"}, :client, :gag
+        def on_ping(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosClientGag, [])
+
+      try do
+        {{^pid, :on_ping}, chain} = chain_skeleton(pid, :on_ping)
+
+        assert chain.direction == :client
+        assert chain.effect == :gag
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosClientGag)
+      :code.delete(Eclipse.TestPlugin.PosClientGag)
+    end
+  end
+
+  describe "positional-flag DSL — :conditional" do
+    test "match SPEC, :conditional — handler must be arity-3; arity-4 raises CompileError" do
+      assert_raise CompileError, ~r/arity-3/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.PosConditionalBadArity do
+          use Eclipse.Plugin, name: :pos_cond_bad_arity, deps: []
+          oc_match {:line, ~r/^x$/}, :conditional
+          def on_x(_, _, _, state), do: {:none, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosConditionalBadArity)
+      :code.delete(Eclipse.TestPlugin.PosConditionalBadArity)
+    end
+
+    test "match SPEC, :conditional with arity-3 handler compiles cleanly" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.PosConditionalOk do
+        use Eclipse.Plugin, name: :pos_cond_ok, deps: []
+        oc_match {:line, ~r/^x$/}, :conditional
+        def on_x(_, _, state), do: {:none, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.PosConditionalOk, :on_x, 3)
+    after
+      :code.purge(Eclipse.TestPlugin.PosConditionalOk)
+      :code.delete(Eclipse.TestPlugin.PosConditionalOk)
+    end
+  end
+
+  describe "positional-flag DSL — :gag/:replace forbidden on then/then_maybe" do
+    test "then SPEC, :gag raises CompileError (length-1-only rule)" do
+      assert_raise CompileError, ~r/only valid on length-1 chains/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.ThenGag do
+          use Eclipse.Plugin, name: :then_gag, deps: []
+          oc_match {:line, ~r/^a$/}
+          oc_then {:line, ~r/^b$/}, :gag
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.ThenGag)
+      :code.delete(Eclipse.TestPlugin.ThenGag)
+    end
+
+    test "then_maybe SPEC, :gag raises CompileError (length-1-only rule)" do
+      assert_raise CompileError, ~r/only valid on length-1 chains/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.ThenMaybeGag do
+          use Eclipse.Plugin, name: :then_maybe_gag, deps: []
+          oc_match {:line, ~r/^a$/}
+          oc_then_maybe {:line, ~r/^b$/}, :gag
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.ThenMaybeGag)
+      :code.delete(Eclipse.TestPlugin.ThenMaybeGag)
+    end
+  end
+
+  describe "positional-flag DSL — :client forbidden on oc_then/oc_then_maybe (D-05 direction-uniform)" do
+    test "oc_then SPEC, :client raises CompileError" do
+      assert_raise CompileError,
+                   ~r/:client.*not valid on `oc_then`|direction.*oc_then|oc_then.*direction/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.ThenClient do
+                       use Eclipse.Plugin, name: :then_client, deps: []
+                       oc_match {:line, ~r/^a$/}
+                       oc_then {:line, ~r/^b$/}, :client
+                       def on_ab(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.ThenClient)
+      :code.delete(Eclipse.TestPlugin.ThenClient)
+    end
+  end
+
+  describe "positional-flag DSL — :replace validation" do
+    test ":replace with both literal value AND do-block raises CompileError" do
+      assert_raise CompileError, ~r/:replace.*both|both.*:replace/, fn ->
+        Code.eval_string(~S"""
+        defmodule Eclipse.TestPlugin.ReplaceAmbiguous do
+          use Eclipse.Plugin, name: :replace_ambiguous, deps: []
+          oc_match {:line, ~r/^x$/}, :replace, "literal", do: "block"
+          def on_x(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.ReplaceAmbiguous)
+      :code.delete(Eclipse.TestPlugin.ReplaceAmbiguous)
+    end
+  end
+
+  describe "positional-flag DSL — @eclipse_alias retirement" do
+    test "@eclipse_alias use raises CompileError pointing at oc_match {…}, :client, … migration" do
+      assert_raise CompileError, ~r/@eclipse_alias.*removed|match.*:client/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.AliasRetired do
+          use Eclipse.Plugin, name: :alias_retired, deps: []
+          @eclipse_alias ~r/^kk$/
+          def alias_kk(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.AliasRetired)
+      :code.delete(Eclipse.TestPlugin.AliasRetired)
+    end
+  end
+
+  describe "positional-flag DSL — :client, :replace do block combined" do
+    test "match SPEC, :client, :replace do BODY end — combined direction + do-block effect" do
+      Code.eval_string(~S"""
+      defmodule Eclipse.TestPlugin.PosClientReplaceBlock do
+        use Eclipse.Plugin, name: :pos_client_replace_block, deps: []
+        oc_match {:line, ~r/^go (?<dest>\w+)$/}, :client, :replace do
+          "go #{var!(captures)[:dest]} quickly"
+        end
+        def on_go(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.PosClientReplaceBlock, [])
+
+      try do
+        {{^pid, :on_go}, chain} = chain_skeleton(pid, :on_go)
+
+        assert chain.direction == :client
+        assert match?({:replace, _}, chain.effect)
+        {:replace, fun} = chain.effect
+        assert fun.(%{dest: "west"}, nil) == "go west quickly"
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.PosClientReplaceBlock)
+      :code.delete(Eclipse.TestPlugin.PosClientReplaceBlock)
+    end
+  end
+
+  describe "Req. 4 — effect-on-terminator validation" do
+    test "effect declared on a non-terminator step raises CompileError" do
+      assert_raise CompileError, ~r/effect must be declared on the terminator step only/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.NonTerminatorEffect do
+          use Eclipse.Plugin, name: :non_term_effect, deps: []
+          oc_match {:line, ~r/^A$/}, :gag
+          oc_then {:line, ~r/^B$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.NonTerminatorEffect)
+      :code.delete(Eclipse.TestPlugin.NonTerminatorEffect)
+    end
+  end
+
+  describe "length-1-only effects — :gag and {:replace, _}" do
+    test ":gag on a multi-step chain raises CompileError (keyword-form for backwards coverage)" do
+      assert_raise CompileError, ~r/only valid on length-1 chains/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.MultiStepGag do
+          use Eclipse.Plugin, name: :multi_step_gag, deps: []
+          oc_match {:line, ~r/^A$/}
+          oc_then {:line, ~r/^B$/}, :gag
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.MultiStepGag)
+      :code.delete(Eclipse.TestPlugin.MultiStepGag)
+    end
+
+    test ":gag on a 3-step chain raises CompileError" do
+      # Compile-time half of the length-1-only rule for `:gag`. The runtime
+      # half lives in `test/eclipse/triggers_test.exs` —
+      # `Validation.validate_chain_effect/1` now also returns
+      # `{:error, :effect_requires_length_1}` for direct
+      # `Eclipse.Triggers.register_chain/1` callers, so both registration
+      # paths reject multi-step `:gag` uniformly. Same shape as the 2-step
+      # MultiStepGag test above with one extra `oc_then`.
+      assert_raise CompileError, ~r/only valid on length-1 chains/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.ThreeStepGag do
+          use Eclipse.Plugin, name: :three_step_gag, deps: []
+          oc_match {:line, ~r/^A$/}
+          oc_then {:line, ~r/^B$/}
+          oc_then {:line, ~r/^C$/}, :gag
+          def on_abc(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.ThreeStepGag)
+      :code.delete(Eclipse.TestPlugin.ThreeStepGag)
+    end
+
+    test ":replace on a multi-step chain raises CompileError (positional form)" do
+      # `then SPEC, :replace, value` is rejected at the macro site
+      # because :replace is length-1-only. The error message includes "only
+      # valid on length-1 chains" so the migration target is unambiguous.
+      assert_raise CompileError, ~r/only valid on length-1 chains/, fn ->
+        Code.eval_string(~S"""
+        defmodule Eclipse.TestPlugin.MultiStepReplace do
+          use Eclipse.Plugin, name: :multi_step_replace, deps: []
+          oc_match {:line, ~r/^A$/}
+          oc_then {:line, ~r/^B$/}, :replace, "X"
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.MultiStepReplace)
+      :code.delete(Eclipse.TestPlugin.MultiStepReplace)
+    end
+
+    test ":conditional on a multi-step chain compiles cleanly" do
+      # `then SPEC, :conditional` is the positional form for declaring
+      # a conditional terminator on a multi-step chain. Conditional handlers
+      # are arity-3 (no conn_pid threading per WARNING dim 7).
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.MultiStepConditional do
+        use Eclipse.Plugin, name: :multi_step_conditional, deps: []
+        oc_match {:line, ~r/^A$/}
+        oc_then {:line, ~r/^B$/}, :conditional
+        def on_ab(_, _, state), do: {:none, state}
+      end
+      """)
+    after
+      :code.purge(Eclipse.TestPlugin.MultiStepConditional)
+      :code.delete(Eclipse.TestPlugin.MultiStepConditional)
+    end
+  end
+end

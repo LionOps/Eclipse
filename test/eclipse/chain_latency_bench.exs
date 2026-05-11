@@ -58,9 +58,12 @@ defmodule Eclipse.ChainLatencyBench do
 
   defp ensure_tables_ready do
     Enum.reduce_while(1..50, :timeout, fn _, _ ->
-      if :ets.whereis(:eclipse_triggers_line) != :undefined and
-           :ets.whereis(:eclipse_triggers_prompt) != :undefined and
-           :ets.whereis(:eclipse_triggers_gmcp) != :undefined do
+      if :ets.whereis(:eclipse_triggers_server_line) != :undefined and
+           :ets.whereis(:eclipse_triggers_server_prompt) != :undefined and
+           :ets.whereis(:eclipse_triggers_server_gmcp) != :undefined and
+           :ets.whereis(:eclipse_triggers_client_line) != :undefined and
+           :ets.whereis(:eclipse_triggers_client_prompt) != :undefined and
+           :ets.whereis(:eclipse_triggers_client_gmcp) != :undefined do
         {:halt, :ok}
       else
         Process.sleep(10)
@@ -83,13 +86,13 @@ defmodule Eclipse.ChainLatencyBench do
     :erlang.monotonic_time(:nanosecond) - t0
   end
 
-  # REVIEW REVISION (Plan 05): TriggerDispatcher reads via
-  # Eclipse.Triggers.all_for_source/1 which auto-selects the source-bucketed
-  # ETS table. The table arg passed in the chain stage is informational —
-  # we use `:eclipse_triggers_line` as the canonical "primary" bucket atom
-  # to match the dispatcher's __eclipse_table__/0 override.
+  # Plan 04A (D-04): TriggerDispatcher reads via
+  # Eclipse.Triggers.all_for_source/2 which auto-selects the direction-tagged
+  # source-bucketed ETS table. The table arg passed in the chain stage is
+  # informational — we use `:eclipse_triggers_server_line` as the canonical
+  # "primary" bucket atom to match the dispatcher's __eclipse_table__/0 override.
   defp dispatcher_chain do
-    [{TriggerDispatcher, :eclipse_triggers_line}]
+    [{TriggerDispatcher, :eclipse_triggers_server_line}]
   end
 
   # REVIEW REVISION (Plan 05): clear all three source-bucketed tables.
@@ -135,11 +138,11 @@ defmodule Eclipse.ChainLatencyBench do
     end)
   end
 
-  test "REVIEW REVISION — register_n_triggers/1 lands rows in source-bucketed tables (Concern #2 contingency pre-applied)" do
+  test "Plan 04A — register_n_triggers/1 lands rows in direction-tagged source-bucketed tables (latency budget protection)" do
     register_n_triggers(100)
-    assert :ets.tab2list(:eclipse_triggers_line) |> length() == 50
-    assert :ets.tab2list(:eclipse_triggers_gmcp) |> length() == 50
-    assert :ets.tab2list(:eclipse_triggers_prompt) == []
+    assert :ets.tab2list(:eclipse_triggers_server_line) |> length() == 50
+    assert :ets.tab2list(:eclipse_triggers_server_gmcp) |> length() == 50
+    assert :ets.tab2list(:eclipse_triggers_server_prompt) == []
     clear_triggers()
   end
 

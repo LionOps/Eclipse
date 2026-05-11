@@ -40,16 +40,21 @@ defmodule Eclipse.GmcpParser do
 
       [header, json_body] ->
         case Jason.decode(json_body) do
-          {:ok, body} when is_map(body) ->
+          {:ok, body} when is_map(body) or is_list(body) ->
+            # Object bodies are the common case (Char.Vitals, Char.Login).
+            # Array bodies are valid IRE GMCP — Core.Supports.Set ships an
+            # array of "Package N" version strings; Char.Items.List ships
+            # an array of item maps; many discoverable IRE packages return
+            # arrays. Without preserving the body the MUD never learns which
+            # packages the client subscribed to and detailed feeds stay off.
             Eclipse.Segment.gmcp(header, body)
 
           {:ok, decoded} ->
-            # Phase 05.3 D-24 (IN-04) — Real-world GMCP packages always send
-            # objects per protocol; a non-map body (number, list, string) is
-            # observability-worth logging at debug level. Caller still gets
-            # body: nil (existing contract — unchanged).
+            # Top-level scalar (string, number, boolean) — protocol violation
+            # per IRE GMCP convention. Preserve header, drop body, log for
+            # visibility.
             Logger.debug(
-              "Eclipse.GmcpParser: non-map JSON body dropped — " <>
+              "Eclipse.GmcpParser: scalar JSON body dropped — " <>
                 "package=#{inspect(header)}, body=#{inspect(decoded)}"
             )
 

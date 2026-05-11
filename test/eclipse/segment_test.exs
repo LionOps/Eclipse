@@ -121,5 +121,128 @@ defmodule Eclipse.SegmentTest do
       expected = <<0xFF, 0xFA, 0xC9>> <> "Core.Ping" <> <<0xFF, 0xF0>>
       assert encoded == expected
     end
+
+    test ":gmcp with array body wraps in IAC SB GMCP <header> SP <json-array> IAC SE" do
+      # IRE Core.Supports.Set ships an array of "Package N" strings. The
+      # encoder must round-trip arrays exactly the same way it does objects.
+      body = ["Char 1", "Char.Skills 1", "Room 1"]
+      seg = Eclipse.Segment.gmcp("Core.Supports.Set", body)
+      encoded = Eclipse.Segment.encode(seg)
+
+      json = Jason.encode!(body)
+      expected = <<0xFF, 0xFA, 0xC9>> <> "Core.Supports.Set" <> " " <> json <> <<0xFF, 0xF0>>
+      assert encoded == expected
+    end
+  end
+
+  describe ":terminator field (Phase 6 D-07)" do
+    test "default is nil — constructed via line/3" do
+      seg = Eclipse.Segment.line("kk", "kk")
+      assert seg.terminator == nil
+    end
+
+    test "default is nil — constructed via raw struct literal" do
+      seg = %Eclipse.Segment{
+        type: :line,
+        source: :server,
+        flags: MapSet.new(),
+        raw_text: "kk",
+        stripped_text: "kk"
+      }
+
+      assert seg.terminator == nil
+    end
+
+    test "encode/1 :line with nil terminator falls back to \\r\\n (5.2 behavior preserved)" do
+      seg = %Eclipse.Segment{
+        type: :line,
+        source: :server,
+        flags: MapSet.new(),
+        raw_text: "kk",
+        stripped_text: "kk",
+        terminator: nil
+      }
+
+      assert Eclipse.Segment.encode(seg) == "kk\r\n"
+    end
+
+    test "encode/1 :line with terminator: \"\\n\" emits raw_text + \\n" do
+      seg = %Eclipse.Segment{
+        type: :line,
+        source: :client,
+        flags: MapSet.new(),
+        raw_text: "kk",
+        stripped_text: "kk",
+        terminator: "\n"
+      }
+
+      assert Eclipse.Segment.encode(seg) == "kk\n"
+    end
+
+    test "encode/1 :line with terminator: \"\\r\\n\" emits raw_text + \\r\\n" do
+      seg = %Eclipse.Segment{
+        type: :line,
+        source: :client,
+        flags: MapSet.new(),
+        raw_text: "kk",
+        stripped_text: "kk",
+        terminator: "\r\n"
+      }
+
+      assert Eclipse.Segment.encode(seg) == "kk\r\n"
+    end
+
+    test "encode/1 :prompt ignores terminator field (terminator is :line-only per D-07)" do
+      seg = %Eclipse.Segment{
+        type: :prompt,
+        source: :server,
+        flags: MapSet.new(),
+        raw_text: "HP:50>",
+        stripped_text: "HP:50>",
+        terminator: "\n"
+      }
+
+      assert Eclipse.Segment.encode(seg) == "HP:50>"
+    end
+
+    test "Eclipse.Segment.line/3 leaves terminator nil (server-direction default)" do
+      seg = Eclipse.Segment.line("kk", "kk")
+      assert seg.terminator == nil
+      assert Eclipse.Segment.encode(seg) == "kk\r\n"
+    end
+  end
+
+  describe "ME-04 — escape_iac/1 (RFC 855 §3 subneg IAC doubling)" do
+    test "passes through bytes that don't include 0xFF" do
+      assert Eclipse.Segment.escape_iac("hello world") == "hello world"
+    end
+
+    test "doubles a single IAC byte" do
+      assert Eclipse.Segment.escape_iac(<<0xFF>>) == <<0xFF, 0xFF>>
+    end
+
+    test "every 0xFF byte in an unescaped payload is doubled independently — adjacent 0xFFs each get their own escape" do
+      # The input fixture is an UNESCAPED payload — the shape `TelnetParser`
+      # produces after un-doubling the wire IAC pairs at telnet_parser.ex:186-189.
+      # The adjacent `0xFF, 0xFF` in the input is therefore two literal `0xFF`
+      # bytes (NOT an already-escaped single byte), so the correct re-escape
+      # per RFC 855 §3 doubles each independently — four `0xFF` bytes on the
+      # wire. Caller contract: `escape_iac/1` always receives unescaped bytes;
+      # the parser owns the un-doubling half of the round-trip.
+      payload = <<"a", 0xFF, "b", 0xFF, 0xFF, "c">>
+      expected = <<"a", 0xFF, 0xFF, "b", 0xFF, 0xFF, 0xFF, 0xFF, "c">>
+      assert Eclipse.Segment.escape_iac(payload) == expected
+    end
+
+    test "GMCP encode escapes IAC bytes inside the JSON body" do
+      # A body containing a string with an embedded 0xFF byte. Jason
+      # encodes 0xFF as a UTF-8 escape sequence in the JSON output, but
+      # if a malformed payload reaches encode/1 with a literal 0xFF in
+      # the binary, the escape pipeline must still double it on the wire.
+      # Easier shape: bypass Jason by inspecting the helper directly with
+      # a payload that already contains 0xFF.
+      raw_payload = <<"Foo", 0xFF, "Bar">>
+      assert Eclipse.Segment.escape_iac(raw_payload) == <<"Foo", 0xFF, 0xFF, "Bar">>
+    end
   end
 end

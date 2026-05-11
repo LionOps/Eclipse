@@ -24,7 +24,17 @@ defmodule Eclipse.TriggerDispatcherTest do
     :ok = ensure_tables_ready()
 
     Enum.each(
-      [:eclipse_triggers_line, :eclipse_triggers_prompt, :eclipse_triggers_gmcp],
+      [
+        :eclipse_triggers_server_line,
+        :eclipse_triggers_server_prompt,
+        :eclipse_triggers_server_gmcp,
+        :eclipse_triggers_client_line,
+        :eclipse_triggers_client_prompt,
+        :eclipse_triggers_client_gmcp,
+        :eclipse_chain_cursors,
+        :eclipse_chain_cursor_index,
+        :eclipse_chain_skeletons
+      ],
       fn name ->
         case :ets.whereis(name) do
           :undefined -> :ok
@@ -34,7 +44,11 @@ defmodule Eclipse.TriggerDispatcherTest do
     )
 
     :sys.replace_state(TriggerDispatcher, fn s ->
-      Map.merge(s, %{monitors: %{}, owners_index: %{}})
+      Map.merge(s, %{
+        monitors: %{},
+        owners_index: %{},
+        conn_monitors: %{}
+      })
     end)
 
     :ok
@@ -42,9 +56,14 @@ defmodule Eclipse.TriggerDispatcherTest do
 
   defp ensure_tables_ready do
     Enum.reduce_while(1..50, :timeout, fn _, _ ->
-      if :ets.whereis(:eclipse_triggers_line) != :undefined and
-           :ets.whereis(:eclipse_triggers_prompt) != :undefined and
-           :ets.whereis(:eclipse_triggers_gmcp) != :undefined do
+      if :ets.whereis(:eclipse_triggers_server_line) != :undefined and
+           :ets.whereis(:eclipse_triggers_server_prompt) != :undefined and
+           :ets.whereis(:eclipse_triggers_server_gmcp) != :undefined and
+           :ets.whereis(:eclipse_triggers_client_line) != :undefined and
+           :ets.whereis(:eclipse_triggers_client_prompt) != :undefined and
+           :ets.whereis(:eclipse_triggers_client_gmcp) != :undefined and
+           :ets.whereis(:eclipse_chain_cursors) != :undefined and
+           :ets.whereis(:eclipse_chain_cursor_index) != :undefined do
         {:halt, :ok}
       else
         Process.sleep(10)
@@ -77,7 +96,8 @@ defmodule Eclipse.TriggerDispatcherTest do
       out = TriggerDispatcher.process(seg, nil)
 
       assert out == seg
-      assert_receive {:trigger_match, :n, ["world"], ^seg}, 100
+      conn_pid = self()
+      assert_receive {:trigger_match, :n, ["world"], ^seg, ^conn_pid}, 100
     end
 
     test "effect: :gag → :gag flag set on segment AND notification fires" do
@@ -95,7 +115,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       out = TriggerDispatcher.process(seg, nil)
 
       assert Eclipse.Segment.gagged?(out)
-      assert_receive {:trigger_match, :g, [], _seg}, 100
+      assert_receive {:trigger_match, :g, [], _seg, _conn_pid}, 100
     end
 
     test "effect: {:replace, fn} → segment text mutated AND notification fires" do
@@ -114,7 +134,7 @@ defmodule Eclipse.TriggerDispatcherTest do
 
       assert out.raw_text == "HOWDY WORLD"
       assert out.stripped_text == "HOWDY WORLD"
-      assert_receive {:trigger_match, :r, ["world"], _seg}, 100
+      assert_receive {:trigger_match, :r, ["world"], _seg, _conn_pid}, 100
     end
 
     test "Phase 05.3 WR-05 — :replace closure returning non-binary logs warning + segment unchanged" do
@@ -148,6 +168,41 @@ defmodule Eclipse.TriggerDispatcherTest do
 
       # Cleanup so subsequent tests are not polluted.
       :ok = Eclipse.Triggers.unregister(:wr05_non_binary_replace, self())
+    end
+
+    test "HI-01 — :replace closure that raises is rescued; segment unchanged + warning logged" do
+      # Pre-fix the trigger dispatcher's apply_effect/3 for {:replace, fn}
+      # forwarded raises up through process/2, crashing the
+      # ConnectionHandler GenServer (the moduledoc claim of try/rescue was
+      # aspirational, not implemented). HI-01 adds the rescue. A user
+      # closure that raises now logs a warning and the segment passes
+      # through unchanged.
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :hi01_raising_replace,
+          source: :line,
+          pattern: ~r/.*/,
+          effect: {:replace, fn _captures, _seg -> raise "boom from plugin" end},
+          notify: nil,
+          owner: self()
+        })
+
+      seg = line_seg("untouched")
+
+      log =
+        capture_log(fn ->
+          out = TriggerDispatcher.process(seg, nil)
+          # Segment unchanged after the rescue.
+          assert out.raw_text == "untouched"
+          assert out.stripped_text == "untouched"
+          assert out.flags == seg.flags
+        end)
+
+      assert log =~ "raised"
+      assert log =~ "boom from plugin"
+      assert log =~ ":hi01_raising_replace"
+
+      :ok = Eclipse.Triggers.unregister(:hi01_raising_replace, self())
     end
 
     test "effect: :conditional → sync GenServer.call to plugin returns {effect, state}; effect applied (D-09)" do
@@ -205,8 +260,49 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert out.stripped_text == "REPLACED"
 
       # WR-04: NO notification must arrive — :conditional suppresses it.
-      refute_receive {:trigger_match, _, _, _}, 50
+      refute_receive {:trigger_match, _, _, _, _}, 50
 
+      GenServer.stop(plugin_pid)
+    end
+
+    test "PR 19 third-pass BLOCKER: conditional resolver returns {:replace, non_fun} → catchall logs + fail open (no FunctionClauseError)" do
+      # The conditional resolver returns `{{:replace, "not_a_function"}, state}`.
+      # plugin.ex's auto-injected handle_call/3 accepts ANY `{{:replace, _}, _}`
+      # shape without validating the second tuple element is `is_function(_, 2)`.
+      # The dispatcher wraps it into a synthetic Trigger and recursively
+      # dispatches; without an apply_effect/3 catchall, the recursive call would
+      # match no head (the `{:replace, fun}` head guards on `is_function(fun, 2)`)
+      # and raise FunctionClauseError, crashing the conn process.
+      #
+      # Mirrors the chain-side `apply_chain_effect(_effect, _ctx, seg)` catchall.
+      {:ok, plugin_pid} =
+        GenServer.start_link(Eclipse.TestPlugin.MalformedReplaceConditional, [])
+
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :malformed_replace_resolver,
+          source: :line,
+          pattern: ~r/^malformed (\w+)$/,
+          effect: :conditional,
+          notify: plugin_pid,
+          owner: self()
+        })
+
+      seg = line_seg("malformed input")
+
+      log =
+        capture_log(fn ->
+          out = TriggerDispatcher.process(seg, nil)
+          refute Eclipse.Segment.gagged?(out)
+          assert out.raw_text == seg.raw_text
+          assert out.stripped_text == seg.stripped_text
+        end)
+
+      assert log =~ "unrecognized effect"
+      assert log =~ ~s/{:replace, "not_a_function"}/
+      assert log =~ "segment unchanged"
+
+      :ok = Eclipse.Triggers.unregister(:malformed_replace_resolver, self())
       GenServer.stop(plugin_pid)
     end
 
@@ -276,36 +372,24 @@ defmodule Eclipse.TriggerDispatcherTest do
       :ok = Eclipse.Triggers.unregister(:dead_pid_resolver, self())
     end
 
-    test ":conditional with notify: nil → degenerate fallback logs + segment unchanged" do
-      # Direct ETS write to bypass register/1 (which would normally guard nil).
-      # The fallback apply_effect clause is only reachable via a hand-built
-      # registration — so this is the only honest way to exercise it.
-      :ets.insert(
-        :eclipse_triggers_line,
-        {{self(), :degenerate_conditional},
-         %T{
-           id: :degenerate_conditional,
-           source: :line,
-           pattern: ~r/^degen$/,
-           effect: :conditional,
-           notify: nil,
-           owner: self()
-         }}
-      )
+    test ":conditional with notify: nil is rejected at registration (WR-03)" do
+      # WR-03: registering a :conditional trigger without a notify pid would
+      # leave the hot-path apply_effect/3 either logging per matching segment
+      # (old behavior) or hitting a FunctionClauseError (post-fix). Fail fast
+      # at registration so neither pathology is possible. The macro-injected
+      # @match path always sets notify: self(), so this only catches imperative
+      # Eclipse.Triggers.register/1 callers (tests, future plugins).
+      result =
+        Eclipse.Triggers.register(%T{
+          id: :degenerate_conditional,
+          source: :line,
+          pattern: ~r/^degen$/,
+          effect: :conditional,
+          notify: nil,
+          owner: self()
+        })
 
-      seg = line_seg("degen")
-
-      log =
-        capture_log(fn ->
-          out = TriggerDispatcher.process(seg, nil)
-          refute Eclipse.Segment.gagged?(out)
-          assert out.raw_text == seg.raw_text
-        end)
-
-      assert log =~ "registered without a notify pid"
-      assert log =~ ":degenerate_conditional"
-
-      :ets.delete(:eclipse_triggers_line, {self(), :degenerate_conditional})
+      assert result == {:error, :conditional_requires_notify}
     end
 
     test "conditional resolver does not respond → 50ms timeout + Logger.warning + fallback to :none (D-21, D-22)" do
@@ -349,19 +433,19 @@ defmodule Eclipse.TriggerDispatcherTest do
       seg_charisma = gmcp_seg("Charisma.Foo", %{})
 
       _ = TriggerDispatcher.process(seg_vitals, nil)
-      assert_receive {:trigger_match, :char_prefix, [], _}, 100
+      assert_receive {:trigger_match, :char_prefix, [], _, _}, 100
 
       _ = TriggerDispatcher.process(seg_items, nil)
-      assert_receive {:trigger_match, :char_prefix, [], _}, 100
+      assert_receive {:trigger_match, :char_prefix, [], _, _}, 100
 
       _ = TriggerDispatcher.process(seg_exact, nil)
-      assert_receive {:trigger_match, :char_prefix, [], _}, 100
+      assert_receive {:trigger_match, :char_prefix, [], _, _}, 100
 
       _ = TriggerDispatcher.process(seg_not, nil)
-      refute_receive {:trigger_match, :char_prefix, _, _}, 50
+      refute_receive {:trigger_match, :char_prefix, _, _, _}, 50
 
       _ = TriggerDispatcher.process(seg_charisma, nil)
-      refute_receive {:trigger_match, :char_prefix, _, _}, 50
+      refute_receive {:trigger_match, :char_prefix, _, _, _}, 50
     end
   end
 
@@ -394,13 +478,61 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Eclipse.Segment.gagged?(out)
 
       # Both notifications fire (D-25 cast immediately).
-      assert_receive {:trigger_match, :m_replace, _, _}, 100
-      assert_receive {:trigger_match, :m_gag, _, _}, 100
+      assert_receive {:trigger_match, :m_replace, _, _, _}, 100
+      assert_receive {:trigger_match, :m_gag, _, _, _}, 100
     end
   end
 
-  describe "REVIEW REVISION — source-bucket landing (Concern #2 latency budget)" do
-    test "registrations land in source-bucketed tables — :line bucket gets the row, others stay empty" do
+  describe "Plan 04B — cursor + cursor-index tables, conn_monitors, count_cursors/0, 5-tuple notify (Task 1)" do
+    test "Plan 04B — :eclipse_chain_cursors ETS table exists and is empty in steady state" do
+      assert :ets.whereis(:eclipse_chain_cursors) != :undefined,
+             "Plan 04B Task 1 must create :eclipse_chain_cursors named ETS table"
+    end
+
+    test "Plan 04B — :eclipse_chain_cursor_index ETS table exists" do
+      assert :ets.whereis(:eclipse_chain_cursor_index) != :undefined,
+             "Plan 04B Task 1 must create :eclipse_chain_cursor_index named ETS table"
+    end
+
+    test "Plan 04B — dispatcher state carries conn_monitors only (HI-03 + ME-05 retired conns_index + cursor_count)" do
+      # HI-03 — `conns_index` GS-state mirror was retired. Cursor index
+      # lives entirely in `:eclipse_chain_cursor_index` ETS (keyed by
+      # {conn_pid, owner, chain_id} with no value).
+      # ME-05 — `cursor_count` GS-state field was retired; count_cursors/0
+      # now reads `:ets.info(@cursor_table, :size)` lazily.
+      state = :sys.get_state(TriggerDispatcher)
+      assert Map.has_key?(state, :conn_monitors), "state.conn_monitors must exist (D-02)"
+      refute Map.has_key?(state, :conns_index), "state.conns_index was retired in HI-03"
+      refute Map.has_key?(state, :cursor_count), "state.cursor_count was retired in ME-05"
+    end
+
+    test "ME-05 — count_cursors/0 reads :ets.info on the cursor table lazily" do
+      assert function_exported?(TriggerDispatcher, :count_cursors, 0),
+             "TriggerDispatcher.count_cursors/0 must be a public function"
+
+      assert TriggerDispatcher.count_cursors() == 0
+    end
+
+    test "Plan 04B — notify envelope is 5-tuple {:trigger_match, id, captures, seg, conn_pid}" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :nshape,
+          source: :line,
+          pattern: ~r/^shape$/,
+          effect: :none,
+          notify: self(),
+          owner: self()
+        })
+
+      seg = line_seg("shape")
+      _ = TriggerDispatcher.process(seg, nil)
+      conn_pid = self()
+      assert_receive {:trigger_match, :nshape, [], ^seg, ^conn_pid}, 100
+    end
+  end
+
+  describe "Plan 04A — direction-tagged source-bucket landing (D-04, latency budget)" do
+    test "registrations land in direction-tagged source-bucketed tables — :server/:line gets the row, others stay empty" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :a,
@@ -409,9 +541,77 @@ defmodule Eclipse.TriggerDispatcherTest do
           owner: self()
         })
 
-      assert :ets.tab2list(:eclipse_triggers_line) |> length() == 1
-      assert :ets.tab2list(:eclipse_triggers_prompt) == []
-      assert :ets.tab2list(:eclipse_triggers_gmcp) == []
+      assert :ets.tab2list(:eclipse_triggers_server_line) |> length() == 1
+      assert :ets.tab2list(:eclipse_triggers_server_prompt) == []
+      assert :ets.tab2list(:eclipse_triggers_server_gmcp) == []
+      assert :ets.tab2list(:eclipse_triggers_client_line) == []
+      assert :ets.tab2list(:eclipse_triggers_client_prompt) == []
+      assert :ets.tab2list(:eclipse_triggers_client_gmcp) == []
+    end
+  end
+
+  describe "WR-04 — dispatcher restart + heir transfer (regression)" do
+    test "killing TriggerDispatcher with PluginManager alive — heir flow leaves tables usable" do
+      # WR-04 regression: drop_old_then_create/3's production path coordinates
+      # ETS-table cleanup with PluginManager (the heir). On dispatcher crash,
+      # BEAM heir-transfers each table to PluginManager; the new dispatcher's
+      # handle_continue then GenServer.calls PluginManager to drop the
+      # inherited table before recreating it. The test_mode-fallback :badarg
+      # rescue in drop_old_then_create/3 acknowledges a TOCTOU window, but
+      # without an integration-style test the production heir path (which
+      # bypasses that fallback) can drift undetected.
+      pm = Process.whereis(Eclipse.PluginManager)
+
+      if is_nil(pm) do
+        # Test environment without PluginManager — skip rather than exercising
+        # the test_mode fallback (already covered by other tests). The Eclipse
+        # application boots PluginManager unconditionally, so this guard only
+        # trips in unusual test configurations.
+        :ok
+      else
+        before_pid = Process.whereis(TriggerDispatcher)
+        assert is_pid(before_pid), "TriggerDispatcher must be running"
+
+        ref = Process.monitor(before_pid)
+        Process.exit(before_pid, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^before_pid, :killed}, 1_000
+
+        # Wait for the supervisor to restart the dispatcher and for its
+        # handle_continue(:create_tables) to finish recreating the tables.
+        :ok =
+          Enum.reduce_while(1..100, :timeout, fn _, _ ->
+            with new_pid when is_pid(new_pid) <- Process.whereis(TriggerDispatcher),
+                 true <- new_pid != before_pid,
+                 :ok <- ensure_tables_ready() do
+              {:halt, :ok}
+            else
+              _ ->
+                Process.sleep(10)
+                {:cont, :timeout}
+            end
+          end)
+
+        new_pid = Process.whereis(TriggerDispatcher)
+        assert is_pid(new_pid)
+        refute new_pid == before_pid, "dispatcher must restart with a new pid"
+
+        # Tables are heir-deleted and recreated empty. List should be [] (any
+        # imperative triggers from previous tests are lost — Eclipse.Triggers
+        # @moduledoc documents this volatility).
+        assert Eclipse.Triggers.list() == []
+
+        # Confirm the recreated tables are USABLE (the heir transfer didn't
+        # leave them in a half-deleted state). A fresh registration must succeed.
+        {:ok, _} =
+          Eclipse.Triggers.register(%T{
+            id: :wr04_smoke,
+            source: :line,
+            pattern: ~r/^smoke$/,
+            owner: self()
+          })
+
+        assert [_] = :ets.lookup(:eclipse_triggers_server_line, {self(), :wr04_smoke})
+      end
     end
   end
 end

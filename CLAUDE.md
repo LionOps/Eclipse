@@ -151,7 +151,27 @@ Eclipse is an Elixir-based MUD proxy system that sits between a telnet client (e
 <!-- GSD:conventions-start source:CONVENTIONS.md -->
 ## Conventions
 
-Conventions not yet established. Will populate as patterns emerge during development.
+### Naming
+
+#### `oc_` prefix for DSL surface area
+
+`oc` is the bigram representation of Eclipse — visually `o` is the sun, `c` is the crescent moon biting into it (the moment of occlusion). Semantically "oc" reads as *occlude/occult* (one body covering another).
+
+Use `oc_` as a prefix for DSL macros/helpers that get `import`ed into user plugin modules, when the bare name would collide with `Kernel`/stdlib or read as ambiguous.
+
+Examples: `oc_then` (vs `Kernel.then/2`), `oc_match`, `oc_send`, `oc_apply`, `oc_call`.
+
+**Rules:**
+
+- **Prefix with `oc_`** — DSL macros and helpers imported into user code, where the bare name would collide with `Kernel`/stdlib or read ambiguously (`then`, `match`, `send`, `apply`, `call`, etc.).
+- **Don't prefix** — functions reached via a module path (e.g. `Eclipse.Plugin.start_link/1` is already namespaced).
+- **Don't prefix** — internal/private helpers; they aren't surface area.
+
+**Why:** When Eclipse DSL macros are `import`ed into plugin modules, unprefixed names silently shadow `Kernel.then/2` and friends. The `oc_` prefix:
+
+- Moves disambiguation from every plugin author to the library.
+- Signals Eclipse identity at the call site.
+- Gives a unique grep token (`oc_`) for finding all DSL entry points.
 <!-- GSD:conventions-end -->
 
 <!-- GSD:architecture-start source:ARCHITECTURE.md -->

@@ -53,21 +53,35 @@ defmodule Eclipse.GmcpParserTest do
     assert result.body == nil
   end
 
-  test "non-map JSON body (number) is dropped with body: nil (D-24/IN-04)" do
-    # Real-world GMCP packages always send objects per protocol. A non-map JSON
-    # value (number) is treated like malformed input — header preserved, body
-    # nil. (A Logger.debug fires for observability but the test environment's
-    # Logger level filters it; we assert behavior, not the log.)
+  test "scalar JSON body (number) is dropped with body: nil" do
+    # Top-level scalars are a protocol violation per IRE GMCP convention —
+    # all real packages send objects or arrays. Header preserved, body nil.
     result = Eclipse.GmcpParser.parse("Char.Vitals 42")
     assert %Eclipse.Segment{type: :gmcp} = result
     assert result.header == "Char.Vitals"
     assert result.body == nil
   end
 
-  test "non-map JSON body (list) is dropped with body: nil (D-24/IN-04)" do
+  test "array body is preserved (IRE Core.Supports.Set)" do
+    # Live regression: Mudlet's `Core.Supports.Set ["Char 1", ...]` package
+    # subscription was being stripped of its array body, leaving Aetolia
+    # unable to enable detailed GMCP feeds for the requested packages.
+    body = ["Char 1", "Char.Skills 1", "Char.Items 1", "Room 1"]
+
+    result =
+      Eclipse.GmcpParser.parse(
+        ~s(Core.Supports.Set ["Char 1","Char.Skills 1","Char.Items 1","Room 1"])
+      )
+
+    assert %Eclipse.Segment{type: :gmcp} = result
+    assert result.header == "Core.Supports.Set"
+    assert result.body == body
+  end
+
+  test "array body of integers is preserved" do
     result = Eclipse.GmcpParser.parse(~s(Char.Vitals [1,2,3]))
     assert %Eclipse.Segment{type: :gmcp} = result
     assert result.header == "Char.Vitals"
-    assert result.body == nil
+    assert result.body == [1, 2, 3]
   end
 end

@@ -32,6 +32,9 @@ defmodule Eclipse.Segment do
     header         - populated for :gmcp; nil for :line, :prompt
     body           - populated for :gmcp (or nil for headers without payload);
                      nil for :line, :prompt
+    terminator     - per-segment terminator bytes for :line; nil falls back to
+                     "\\r\\n" in encode/1; populated by Eclipse.LineBuffer in
+                     client-direction mode (Plan 03). Phase 6 D-07.
 
   Constructors initialize `flags: MapSet.new()` so callers never observe a
   nil flag set. `@enforce_keys [:type, :source]` — `:flags` is set at
@@ -41,6 +44,11 @@ defmodule Eclipse.Segment do
 
   @type type :: :line | :prompt | :gmcp
   @type source :: :server | :client
+  # GMCP body covers both objects (most packages — `Char.Vitals`, `Char.Login`)
+  # and arrays (IRE `Core.Supports.Set`, `Char.Items.List` items). Per the IRE
+  # GMCP convention, only objects and arrays appear in production traffic;
+  # primitive scalars at the top level would be a protocol violation.
+  @type gmcp_body :: map() | list() | nil
   @type t :: %__MODULE__{
           type: type(),
           source: source(),
@@ -48,7 +56,8 @@ defmodule Eclipse.Segment do
           raw_text: binary() | nil,
           stripped_text: binary() | nil,
           header: binary() | nil,
-          body: map() | nil
+          body: gmcp_body(),
+          terminator: binary() | nil
         }
 
   # MapSet is an opaque type — Dialyzer cannot reconcile the success typing
@@ -67,7 +76,8 @@ defmodule Eclipse.Segment do
             raw_text: nil,
             stripped_text: nil,
             header: nil,
-            body: nil
+            body: nil,
+            terminator: nil
 
   @doc """
   Construct a `:line` segment. Defaults to `source: :server`.
@@ -101,11 +111,14 @@ defmodule Eclipse.Segment do
 
   @doc """
   Construct a `:gmcp` segment. `body` is `nil` for headers without payload
-  (e.g., `"Core.Ping"`). Defaults to `source: :server`.
+  (e.g., `"Core.Ping"`), a map for object-bodied packages, or a list for
+  array-bodied packages (e.g., IRE `Core.Supports.Set [..]`). Defaults to
+  `source: :server`.
   """
-  @spec gmcp(binary(), map() | nil, source()) :: t()
+  @spec gmcp(binary(), gmcp_body(), source()) :: t()
   def gmcp(header, body, source \\ :server)
-      when is_binary(header) and (is_map(body) or is_nil(body)) and source in [:server, :client] do
+      when is_binary(header) and (is_map(body) or is_list(body) or is_nil(body)) and
+             source in [:server, :client] do
     %__MODULE__{
       type: :gmcp,
       source: source,
@@ -131,23 +144,53 @@ defmodule Eclipse.Segment do
   @doc """
   Encode a segment back to wire bytes for the forward step.
 
-    * `:line`   — appends `\\r\\n` to `raw_text` (RFC 854 line terminator).
+    * `:line`   — appends the segment's `:terminator` to `raw_text`, falling
+                  back to `\\r\\n` (RFC 854) when nil. Phase 6 D-07: client-
+                  direction segments populate `:terminator` from the captured
+                  terminator bytes (Mudlet sends `\\n`; some clients send
+                  `\\r\\n`); server-direction segments leave it nil.
     * `:prompt` — returns `raw_text` verbatim. The caller (ConnectionHandler)
                   re-emits `IAC GA` or `IAC EOR` after this byte stream per
-                  Pitfall 9 — Segment carries no terminator field by D-19.
+                  Pitfall 9. The `:terminator` field is :line-only and ignored
+                  here.
     * `:gmcp`   — wraps `header` (and JSON body, if present) in
                   `<IAC SB GMCP> ... <IAC SE>` per the GMCP subnegotiation
                   envelope.
   """
   @spec encode(t()) :: binary()
-  def encode(%__MODULE__{type: :line, raw_text: raw}) when is_binary(raw), do: raw <> "\r\n"
+  def encode(%__MODULE__{type: :line, raw_text: raw, terminator: t}) when is_binary(raw) do
+    raw <> (t || "\r\n")
+  end
+
   def encode(%__MODULE__{type: :prompt, raw_text: raw}) when is_binary(raw), do: raw
   def encode(%__MODULE__{type: :gmcp, header: h, body: nil}), do: encode_gmcp(h, "")
 
-  def encode(%__MODULE__{type: :gmcp, header: h, body: body}) when is_map(body),
+  def encode(%__MODULE__{type: :gmcp, header: h, body: body}) when is_map(body) or is_list(body),
     do: encode_gmcp(h, " " <> Jason.encode!(body))
 
   defp encode_gmcp(header, suffix) when is_binary(header) do
-    <<0xFF, 0xFA, 0xC9>> <> header <> suffix <> <<0xFF, 0xF0>>
+    # ME-04 — RFC 855 §3 requires literal `0xFF` (IAC) bytes inside a
+    # subnegotiation payload to be escaped as `0xFF 0xFF`. JSON bodies for
+    # the typical GMCP packages don't contain `0xFF`, but a malicious or
+    # malformed payload could; escape unconditionally so the proxy can't be
+    # tricked into prematurely terminating the subneg.
+    payload = header <> suffix
+    <<0xFF, 0xFA, 0xC9>> <> escape_iac(payload) <> <<0xFF, 0xF0>>
+  end
+
+  @doc """
+  Escape literal `0xFF` (IAC) bytes in a subnegotiation payload by doubling
+  them (RFC 855 §3). Use anywhere telnet subneg payload bytes are written
+  to the wire — an unescaped `0xFF` inside the payload is interpreted as
+  the start of a new IAC sequence, prematurely terminating the subneg.
+  """
+  @spec escape_iac(binary()) :: binary()
+  # WR-10 — `:binary.replace/4` runs in BIF (single linear scan, no
+  # intermediate allocations). The previous recursive `<<a>> <> escape_iac(rest)`
+  # form was O(n²) on payload length because each binary concat allocated
+  # a new binary and copied both sides — surfaced on the connection
+  # hot-path for every GMCP segment encode + every catch-all subneg encode.
+  def escape_iac(bin) when is_binary(bin) do
+    :binary.replace(bin, <<0xFF>>, <<0xFF, 0xFF>>, [:global])
   end
 end

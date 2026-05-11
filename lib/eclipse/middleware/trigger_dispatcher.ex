@@ -1,8 +1,9 @@
 defmodule Eclipse.Middleware.TriggerDispatcher do
   @moduledoc """
-  Built-in middleware (Phase 05.2 — Req. 7) — `process/2` walks the matching
-  source-bucketed ETS table once per inbound segment, applies effects per
-  D-24, and fires notifications per D-25.
+  Built-in middleware (Phase 05.2 — Req. 7; Phase 6 — D-04 bidirectional).
+  `process/2` walks the matching direction-tagged source-bucketed ETS table
+  once per inbound segment, applies effects per D-24, and fires notifications
+  per D-25.
 
   ## Architecture
 
@@ -10,19 +11,35 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   AND a named GenServer that owns the trigger registry. The two halves live
   in the same module because they share the source-bucketed ETS tables —
   the GenServer creates the tables (on `handle_continue/2` for heir-ordering
-  per Pitfall 3) and serializes register/unregister/update writes;
-  `process/2` is a pure function called from the chain runner with no
-  GenServer hop on the hot path (D-07).
+  per Pitfall 3) and serializes register/unregister/update/register_chain
+  writes; `process/2` is a pure function called from the chain runner with
+  no GenServer hop on the hot path (D-07).
 
-  ## ETS layout (REVIEW REVISION — Concern #2 latency budget)
+  Cursor state machine and chain-effect application live in
+  `Eclipse.Middleware.TriggerDispatcher.ChainRunner`; pure
+  registration-time validation predicates live in
+  `Eclipse.Middleware.TriggerDispatcher.Validation`. Both are
+  `@moduledoc false` internal modules — public surface stays here.
 
-  Three named tables — `:eclipse_triggers_line`, `:eclipse_triggers_prompt`,
-  `:eclipse_triggers_gmcp` — each `[:named_table, :public, :set,
+  ## ETS layout (Phase 6 Plan 04A — D-04 bidirectional + 6 direction-tagged buckets)
+
+  Six named tables — `:eclipse_triggers_server_line`,
+  `:eclipse_triggers_server_prompt`, `:eclipse_triggers_server_gmcp`,
+  `:eclipse_triggers_client_line`, `:eclipse_triggers_client_prompt`,
+  `:eclipse_triggers_client_gmcp` — each `[:named_table, :public, :set,
   {:read_concurrency, true}, {:heir, pluginmanager_pid, nil}]`. Rows keyed
-  by `{owner_pid, id}`. `Eclipse.Triggers.all_for_source/1` returns the
-  contents of one bucket without filtering (the prior single-table
-  `:ets.foldl + filter` design walked every row even when no triggers
-  matched the segment's source).
+  by `{owner_pid, id}`. `Eclipse.Triggers.all_for_source/2` returns the
+  contents of one bucket without filtering.
+
+  Plan 04A's bucket layout REPLACES the 5.2 three-table layout outright per
+  the Project Assumption (no backwards compatibility required through
+  milestone 1). Existing 5.2 callers default to `direction: :server` via the
+  `Eclipse.Trigger.direction` field default landed in Plan 02. The
+  `owners_index` key shape moves from `{source, id}` to
+  `{direction, source, id}` mechanically — no shim, no dual-shape walk.
+
+  Cursor + cursor-index ETS tables are deferred to Plan 04B (runtime cursor
+  advance lands there). Plan 04A's scope is pure registration.
 
   ## Heir + restart strategy (Pitfall 3)
 
@@ -44,11 +61,12 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
 
   ## Conditional resolver notification contract
 
-  `:conditional` triggers do NOT emit `{:trigger_match, id, captures, seg}`
+  `:conditional` triggers do NOT emit `{:trigger_match, id, ctx, seg, conn_pid}`
   notifications regardless of what the resolver returns (`:none`, `:gag`, or
   `{:replace, fun}`). The resolver itself IS the notification mechanism — it
-  receives the segment directly via the `{:resolve_conditional, id, captures, seg}`
-  call. Adding an async `:trigger_match` cast on top would be double-dispatch.
+  receives the segment directly via the `{:resolve_conditional, id, ctx, seg}`
+  call (where `ctx` is a `%Eclipse.MatchContext{}`). Adding an async
+  `:trigger_match` cast on top would be double-dispatch.
   Plugin authors who need to observe the resolved effect should read it from
   the `{effect, new_state}` return value of their `handle_call/3` resolver.
 
@@ -56,24 +74,71 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
 
   `apply_effect/3` for `{:replace, fun}` calls `fun.(captures, seg)`
   synchronously inside the chain runner — i.e. inside the
-  `Eclipse.ConnectionHandler` process. The chain runner's `try/rescue`
-  catches raises but blocking calls (File IO, network IO, GenServer.call)
-  STALL the connection. Per `Eclipse.Triggers.@moduledoc` (REVIEW REVISION):
-  `:replace` closures MUST NOT block.
+  `Eclipse.ConnectionHandler` process. The chain runner's `try/rescue/catch`
+  isolates raises, throws, AND exits from user closures (HI-01 + WR-01),
+  but blocking calls (File IO, network IO, GenServer.call) STILL STALL the
+  connection — Elixir can't catch `Process.sleep`. Per
+  `Eclipse.Triggers.@moduledoc` (REVIEW REVISION): `:replace` closures
+  MUST NOT block.
+
+  ## Chain markers (Plan 04B unified shape)
+
+  `register_chain/1` writes a chain-marker map for ALL chains (length-1
+  AND length-N) per Plan 04B's unified registration shape:
+  `%{__chain__: true, chain_id: ..., step_count: ..., owner: ...,
+     source: ..., direction: ..., pattern: ..., effect: ..., notify: ...}`.
+
+  See `insert_chain_row/3`. Length-1 chains complete inline in the bucket
+  walk via `apply_trigger/4`'s `__chain__: true` clause (D-03 fast path,
+  no cursor write). Length-N chains write a cursor row on first match
+  and advance through the cursor walk. Plan 04B's `process/2` cursor-advance branch is what
+  activates them. The marker is committed to the bucket purely so 04B's
+  diff is a behavior addition, not a registration change.
   """
 
   use Eclipse.Middleware,
     name: :trigger_dispatcher,
-    direction: [:server],
+    direction: [:server, :client],
     priority: 100
 
   require Logger
 
-  # REVIEW REVISION — three source-bucketed ETS tables (Concern #2 latency budget)
-  @line_table :eclipse_triggers_line
-  @prompt_table :eclipse_triggers_prompt
-  @gmcp_table :eclipse_triggers_gmcp
-  @all_tables [@line_table, @prompt_table, @gmcp_table]
+  alias Eclipse.MatchContext
+  alias Eclipse.MatchContext.Frame
+  alias Eclipse.Middleware.TriggerDispatcher.ChainRunner
+  alias Eclipse.Middleware.TriggerDispatcher.Validation
+
+  # Phase 6 Plan 04A — six direction-tagged source-bucketed ETS tables (D-04)
+  @server_line_table :eclipse_triggers_server_line
+  @server_prompt_table :eclipse_triggers_server_prompt
+  @server_gmcp_table :eclipse_triggers_server_gmcp
+  @client_line_table :eclipse_triggers_client_line
+  @client_prompt_table :eclipse_triggers_client_prompt
+  @client_gmcp_table :eclipse_triggers_client_gmcp
+
+  # Phase 6 Plan 04B — cursor + cursor-index tables (D-01 hot path; M-3 indexed walk)
+  @cursor_table :eclipse_chain_cursors
+  @cursor_index_table :eclipse_chain_cursor_index
+
+  # HI-02 — chain skeletons live in ETS, not GS state, so the per-segment
+  # cursor-walk lookup (`ChainRunner.lookup_skeleton/1`) does NOT take a
+  # GenServer hop on the hot path (D-07). Writers (register/unregister/
+  # owner-DOWN) all run inside the dispatcher's serialized handle_call
+  # / handle_info so the ETS table has a single writer.
+  @chain_skeletons_table :eclipse_chain_skeletons
+
+  @trigger_tables [
+    @server_line_table,
+    @server_prompt_table,
+    @server_gmcp_table,
+    @client_line_table,
+    @client_prompt_table,
+    @client_gmcp_table
+  ]
+  # ME-02 + LO-01 — `@all_tables` was retired after the trigger lookup paths
+  # narrowed to `@trigger_tables` only. Cursor / cursor-index / skeletons
+  # tables have their own ETS module attributes used at their specific call
+  # sites; no aggregate is needed.
 
   # D-21
   @conditional_timeout 50
@@ -82,45 +147,156 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   # owns ETS, so __eclipse_table__/0 returns the canonical "primary" bucket
   # name. PluginManager.middleware_chain/1 in Plan 06 uses this for chain
   # composition; the dispatcher's process/2 ignores its `table` argument
-  # and reads all three buckets via `Eclipse.Triggers.all_for_source/1`.
+  # and reads all six buckets via `Eclipse.Triggers.all_for_source/2`.
   # NOTE: __eclipse_table__/0 is NOT a behaviour callback — it's an injected
   # accessor with a `defoverridable` default. Do not add @impl annotations.
-  def __eclipse_table__, do: @line_table
+  def __eclipse_table__, do: @server_line_table
 
   # ---------------------------------------------------------------------------
   # Eclipse.Middleware behaviour — pure-function in-path stage (D-07)
   # ---------------------------------------------------------------------------
 
   @impl Eclipse.Middleware
-  def process(%Eclipse.Segment{} = seg, _table) do
-    triggers = Eclipse.Triggers.all_for_source(seg.type)
+  def process(%Eclipse.Segment{source: dir, type: src} = seg, _table) do
+    # Plan 04B (D-09): conn_pid is captured once and threaded through the reduce
+    # closure + cursor walk. Chain runner runs in the ConnectionHandler process,
+    # so `conn_pid = self()` at the dispatcher's call site.
+    conn_pid = self()
+    rows = Eclipse.Triggers.all_rows_for_source(dir, src)
 
-    # Each trigger is matched against the ORIGINAL segment so a `:replace`
-    # earlier in the list can't mask matches for later triggers (Pitfall:
-    # naive `acc`-threaded matching makes the order of `:gag` vs `:replace`
+    # Pass 1: bucket walk. Both %Eclipse.Trigger{} rows AND chain-marker maps
+    # live in the same bucket — apply_trigger/4 head-pattern-matches to route.
+    # Each row is matched against the ORIGINAL segment so a `:replace` earlier
+    # in the list can't mask matches for later triggers (Pitfall: naive
+    # `acc`-threaded matching makes the order of `:gag` vs `:replace`
     # observable, which contradicts D-24's "any :gag wins" semantics).
-    # Effects are still ACCUMULATED into `acc` so flags from earlier
-    # triggers persist.
-    Enum.reduce(triggers, seg, fn t, acc ->
-      case match_trigger(t, seg) do
-        {:match, captures} ->
-          new_seg = apply_effect(t, acc, captures)
-          # Phase 05.3 D-01 (CR-01) — for :conditional effects, apply_effect/3
-          # already invoked the user's handler synchronously via
-          # GenServer.call(plugin_pid, {:resolve_conditional, ...}) at line ~416.
-          # The D-25 notify cast would re-fire the same handler asynchronously
-          # via the macro-injected handle_info({:trigger_match, ...}) clause —
-          # running side effects twice and emitting Logger.warning on every
-          # match (because {effect, new_state} doesn't match {:ok, _}).
-          # Skip notify for :conditional. Other effects (:none | :gag |
-          # {:replace, fn}) still fire the cast per D-25.
-          unless t.effect == :conditional, do: notify(t, captures, new_seg)
-          new_seg
+    # Effects are still ACCUMULATED into `acc` so flags from earlier triggers
+    # persist. Length-N chain markers write a NEW cursor row in this pass via
+    # maybe_start_chain/4 — `acc` flows through unchanged. Length-1 chain
+    # markers complete inline and may mutate `acc` (gag, replace).
+    seg_after_bucket =
+      Enum.reduce(rows, seg, fn t, acc ->
+        apply_trigger(t, acc, seg, conn_pid)
+      end)
 
-        :no_match ->
-          acc
-      end
-    end)
+    # Pass 2: cursor walk. Per RESEARCH WARNING dim 5 / M-3, the walk is bounded
+    # to O(active_chains_for_this_connection) by the cursor-index lookup.
+    # HI-03 — cursor-index is keyed by {conn_pid, owner, chain_id}; match
+    # against the conn_pid prefix to enumerate {owner, chain_id} pairs.
+    cursor_keys =
+      :ets.match(@cursor_index_table, {{conn_pid, :"$1", :"$2"}})
+      |> Enum.map(fn [owner, chain_id] -> {owner, chain_id} end)
+
+    seg_after_cursors =
+      Enum.reduce(cursor_keys, seg_after_bucket, fn {owner, chain_id}, acc_seg ->
+        case :ets.lookup(@cursor_table, {conn_pid, owner, chain_id}) do
+          [{_key, step_index, ctx}] ->
+            chain = ChainRunner.lookup_skeleton({owner, chain_id}, @chain_skeletons_table)
+
+            if chain do
+              # WR-05: thread BOTH the original `seg` (used by match_chain_step
+              # for cursor advance decisions — matching against pre-mutation
+              # text so a `:replace` from an earlier trigger in the bucket walk
+              # doesn't change what subsequent cursors see) AND `acc_seg` (the
+              # effect-composed segment that complete_chain applies the chain's
+              # final effect to, so a terminator-step `{:replace, fn}` composes
+              # correctly with bucket-walk mutations).
+              ChainRunner.advance_cursor(
+                {conn_pid, owner, chain_id},
+                step_index,
+                ctx,
+                chain,
+                seg,
+                acc_seg,
+                conn_pid,
+                @cursor_table
+              )
+            else
+              # Skeleton dropped (owner died) — drop cursor too on next sweep.
+              acc_seg
+            end
+
+          [] ->
+            acc_seg
+        end
+      end)
+
+    # Pass 3: prompt-boundary cursor sweep (Req. 5 + Pitfall 6). Runs AFTER
+    # the bucket walk + cursor walk so :prompt-rooted chains have already had
+    # a chance to fire / advance.
+    #
+    # Phase 6.x prompt-as-flush — cursors with `reset_on_prompt: true` AND at
+    # least one accumulated frame fire the chain handler with whatever frames
+    # exist before the cursor is cleared. This makes the prompt boundary the
+    # natural terminator for ad-hoc listings (e.g. inventory, ability lists)
+    # where the row count is unknown ahead of time. Effect application is
+    # suppressed on prompt-flush — the declared chain `effect:` belongs to
+    # the terminator step that didn't match. The prompt segment passes
+    # through unchanged. `:conditional` chains never flush on prompt — they
+    # require the synchronous resolver path that prompt-boundary fire can't
+    # provide; they clear-without-fire as before.
+    if seg.type == :prompt do
+      ChainRunner.reset_cursors_on_prompt(
+        conn_pid,
+        seg,
+        @cursor_table,
+        @cursor_index_table,
+        @chain_skeletons_table
+      )
+    end
+
+    seg_after_cursors
+  end
+
+  # Plan 04B — chain markers carry runtime semantics. Length-1 chains take
+  # the D-03 fast path inside maybe_start_chain (no cursor write — the marker
+  # IS the terminator). Length-N chains write a cursor + monitor the conn pid.
+  # The bucket-pass `acc` is updated to the chain-effect-applied segment for
+  # length-1 completions so :gag / :replace effects compose correctly with
+  # other triggers in the same bucket walk.
+  defp apply_trigger(%{__chain__: true} = marker, acc, seg, conn_pid) do
+    ChainRunner.maybe_start_chain(
+      marker,
+      acc,
+      seg,
+      conn_pid,
+      @cursor_table,
+      @cursor_index_table,
+      @chain_skeletons_table
+    )
+  end
+
+  defp apply_trigger(%Eclipse.Trigger{} = t, acc, seg, conn_pid) do
+    case match_trigger(t, seg) do
+      {:match, captures} ->
+        new_seg = apply_effect(t, acc, captures)
+        # Phase 05.3 D-01 (CR-01) — for :conditional effects, apply_effect/3
+        # already invoked the user's handler synchronously via
+        # GenServer.call(plugin_pid, {:resolve_conditional, id, ctx, seg}). The D-25
+        # notify cast would re-fire the same handler asynchronously via the
+        # macro-injected handle_info({:trigger_match, ...}) clause — running
+        # side effects twice. Skip notify for :conditional. Other effects
+        # (:none | :gag | {:replace, fn}) still fire the cast per D-25.
+        unless t.effect == :conditional, do: notify(t, captures, new_seg, conn_pid)
+        new_seg
+
+      :no_match ->
+        acc
+    end
+  end
+
+  # LO-03 — catch-all. The two clauses above cover every shape the
+  # registration paths produce (chain-marker maps + %Eclipse.Trigger{}
+  # structs). A malformed bucket row would otherwise crash the conn
+  # process with FunctionClauseError. Log + skip preserves the
+  # connection; the malformed row stays put for an operator to inspect.
+  defp apply_trigger(other, acc, _seg, _conn_pid) do
+    Logger.warning(
+      "Eclipse.Middleware.TriggerDispatcher: unrecognized bucket row " <>
+        "#{inspect(other)} — skipping (LO-03)"
+    )
+
+    acc
   end
 
   # ---------------------------------------------------------------------------
@@ -129,6 +305,19 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  @doc """
+  Observability helper (Plan 04B — REVIEWS suggestion, opencode + gemini).
+
+  Returns the current count of active cursor rows in `:eclipse_chain_cursors`.
+  Useful diagnostic for the prompt-boundary memory bound: a chain that never
+  completes AND never reset_on_prompt-clears will leave cursors accumulating;
+  `count_cursors/0` makes this visible.
+  """
+  @spec count_cursors() :: non_neg_integer()
+  def count_cursors do
+    GenServer.call(__MODULE__, :count_cursors)
   end
 
   @impl GenServer
@@ -142,11 +331,24 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     # iteration semantics intact.
 
     state = %{
-      tables: @all_tables,
       # %{owner_pid => monitor_ref}
       monitors: %{},
-      # %{owner_pid => MapSet.of({source, id})} — fast :DOWN cleanup
+      # %{owner_pid => MapSet.of({direction, source, id})} — Plan 04A migration
       owners_index: %{},
+      # HI-02 — chain skeletons live in @chain_skeletons_table (ETS), not GS
+      # state. Removed: `chain_skeletons: %{}` GS-state field.
+      # Phase 6 Plan 04B (D-02) — %{conn_pid => monitor_ref} for cursor cleanup on conn drop
+      conn_monitors: %{},
+      # HI-03 — `conns_index` GS-state mirror of @cursor_index_table is gone.
+      # The ETS table is now keyed by {conn_pid, owner, chain_id} with no
+      # value (single-key writes from conn processes; single-key deletes from
+      # the dispatcher cast); no in-memory mirror is needed and the
+      # cross-process read-modify-write race is gone.
+      # ME-05 — `cursor_count` GS-state field retired. count_cursors/0
+      # now reads `:ets.info(@cursor_table, :size)` lazily — single ETS
+      # round-trip, always exact. The previous max-floor bookkeeping was
+      # masking the HI-03 race (since fixed); a counter that drifts has
+      # no observability value once the underlying race is gone.
       __eclipse__: %{name: :trigger_dispatcher, deps: []}
     }
 
@@ -156,6 +358,7 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   @impl GenServer
   def handle_continue(:create_tables, state) do
     base = [:named_table, :public, :set, {:read_concurrency, true}]
+    cursor_opts_extra = [{:write_concurrency, true}]
 
     pm = Process.whereis(Eclipse.PluginManager)
 
@@ -165,9 +368,34 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
         pid when is_pid(pid) -> [{:heir, pid, nil} | base]
       end
 
-    Enum.each(@all_tables, fn name ->
+    Enum.each(@trigger_tables, fn name ->
       drop_old_then_create(name, opts, pm)
     end)
+
+    # Plan 04B — cursor table gets write_concurrency because cursors are
+    # written from connection processes (not just the dispatcher).
+    drop_old_then_create(@cursor_table, cursor_opts_extra ++ opts, pm)
+
+    # HI-03 — cursor-index table is now `ordered_set` keyed by
+    # {conn_pid, owner, chain_id} with no value, eliminating the
+    # MapSet read-modify-write race between conn-process inserts and
+    # dispatcher-cast deletes. write_concurrency: true is still applied
+    # — multiple conn processes still write to disjoint keys.
+    cursor_index_opts =
+      [:named_table, :public, :ordered_set, {:read_concurrency, true}, {:write_concurrency, true}]
+
+    cursor_index_opts =
+      case pm do
+        nil -> cursor_index_opts
+        pid when is_pid(pid) -> [{:heir, pid, nil} | cursor_index_opts]
+      end
+
+    drop_old_then_create(@cursor_index_table, cursor_index_opts, pm)
+
+    # HI-02 — chain_skeletons table. Single writer (the dispatcher itself
+    # via register/unregister/owner-DOWN), many readers (every conn process'
+    # cursor walk). read_concurrency only; no write_concurrency needed.
+    drop_old_then_create(@chain_skeletons_table, opts, pm)
 
     {:noreply, state}
   end
@@ -204,11 +432,7 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
         # WR-03: TOCTOU note — there is a window between :ets.whereis/1 returning
         # a tid and the :ets.delete/1 call below where the BEAM may have already
         # garbage-collected the table (dead-owner cleanup). Rescue ArgumentError
-        # so the subsequent :ets.new/2 can proceed. This mirrors the same guard
-        # in handle_call({:drop_inherited_table, name}) at line ~614, which covers
-        # the production (PluginManager-owned) path. The production path above
-        # is protected by PluginManager's own rescue; this rescue covers the
-        # test-mode branch that bypasses that handler.
+        # so the subsequent :ets.new/2 can proceed.
         try do
           :ets.delete(name)
         rescue
@@ -220,19 +444,30 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   end
 
   # ---------------------------------------------------------------------------
-  # register / unregister / update — D-26 tagged-tuple returns
+  # register / register_chain / unregister / update — D-26 tagged-tuple returns
   # ---------------------------------------------------------------------------
 
   @impl GenServer
+  def handle_call(:count_cursors, _from, state) do
+    # ME-05 — lazy read from the cursor table. Eliminates the
+    # `state.cursor_count` GS-state field and the `max(...,0)` floor
+    # bookkeeping that was masking the HI-03 race (now fixed). Single
+    # ETS round-trip; always exact; no incidental drift on owner-DOWN /
+    # conn-DOWN / unregister sweeps. WR-08 — `:ets.info(_, :size)`
+    # returns `:undefined` if the table doesn't exist yet (handle_continue
+    # restart window), violating the `non_neg_integer()` spec; floor to 0.
+    {:reply, ets_size(@cursor_table), state}
+  end
+
   def handle_call({:register, %Eclipse.Trigger{} = t}, _from, state) do
-    with :ok <- validate_source_pattern(t),
-         :ok <- validate_effect(t),
-         {:ok, table} <- table_for_source(t.source),
+    with :ok <- Validation.validate_source_pattern(t),
+         :ok <- Validation.validate_effect(t),
+         {:ok, table} <- table_for_direction_source(t.direction, t.source),
          :ok <- insert_new(table, t) do
       state2 =
         state
         |> ensure_monitor(t.owner)
-        |> index_owner(t.owner, t.source, t.id)
+        |> index_owner(t.owner, t.direction, t.source, t.id)
 
       {:reply, {:ok, t.id}, state2}
     else
@@ -240,12 +475,63 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     end
   end
 
+  def handle_call({:register_chain, %Eclipse.Chain{} = chain}, _from, state) do
+    with :ok <- Validation.validate_chain_shape(chain),
+         :ok <- Validation.validate_chain_effect(chain),
+         :ok <- Validation.check_chain_duplicate(chain, @chain_skeletons_table),
+         [first_step | _] <- chain.steps,
+         {:ok, table} <- table_for_direction_source(chain.direction, first_step.source),
+         :ok <- Validation.validate_all_chain_steps(chain.steps) do
+      # WR-03 — write the skeleton FIRST, then the bucket marker. `process/2`
+      # runs in arbitrary connection processes WITHOUT a GenServer hop, so
+      # there's a window where a conn could see the bucket marker, look up
+      # the skeleton, and get `nil` — chain start silently lost. Skeleton-
+      # first ordering closes the window.
+      :ets.insert(@chain_skeletons_table, {{chain.owner, chain.id}, chain})
+
+      case insert_chain_row(table, chain, first_step) do
+        :ok ->
+          state2 =
+            state
+            |> ensure_monitor(chain.owner)
+            |> index_owner(chain.owner, chain.direction, first_step.source, chain.id)
+
+          {:reply, {:ok, chain.id}, state2}
+
+        {:error, _} = err ->
+          # Roll back the skeleton if the bucket insert lost a race we
+          # didn't catch in check_chain_duplicate/1. Defensive — in practice
+          # check_chain_duplicate guards this path, but the rollback keeps
+          # the skeleton/bucket invariants aligned regardless.
+          :ets.delete(@chain_skeletons_table, {chain.owner, chain.id})
+          {:reply, err, state}
+      end
+    else
+      {:error, _} = err -> {:reply, err, state}
+    end
+  end
+
   def handle_call({:unregister, id, owner}, _from, state) do
     case find_and_delete(owner, id) do
-      {:ok, source} ->
-        # Phase 05.3 D-25 (IN-05) — use the demonitor variant; this is the
-        # unregister path where the owner may now have zero remaining triggers.
-        state2 = unindex_owner_and_demonitor(state, owner, source, id)
+      {:ok, direction, source} ->
+        # HI-02 — drop skeleton from ETS. (No-op if the row doesn't exist,
+        # which is fine for length-1 triggers that never had a skeleton.)
+        :ets.delete(@chain_skeletons_table, {owner, id})
+
+        # HI-04 — sweep cursor rows for this chain across all connections.
+        # Pre-fix, imperative unregister-while-cursor-active leaked cursor
+        # rows for the lifetime of the conn pid (lookup_skeleton would
+        # return nil after the skeleton was dropped, but the cursor walk
+        # never deleted the orphan row).
+        :ets.match_delete(@cursor_table, {{:_, owner, id}, :_, :_})
+
+        # HI-04 + HI-03 — sweep the matching cursor-index rows in one ETS
+        # round-trip. ME-05 — count is no longer tracked in GS state;
+        # `count_cursors/0` reads `:ets.info(@cursor_table, :size)` lazily.
+        :ets.match_delete(@cursor_index_table, {{:_, owner, id}})
+
+        state2 = unindex_owner_and_demonitor(state, owner, direction, source, id)
+
         {:reply, :ok, state2}
 
       :not_found ->
@@ -258,26 +544,34 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
       {:ok, _table, %Eclipse.Trigger{} = existing} ->
         updated = struct(existing, fields)
 
-        with :ok <- validate_source_pattern(updated),
-             :ok <- validate_effect(updated) do
-          if updated.source != existing.source do
-            # Cross-bucket source change: delete from old, insert into new.
-            {:ok, old_table} = table_for_source(existing.source)
-            :ets.delete(old_table, {owner, id})
-            {:ok, new_table} = table_for_source(updated.source)
-            :ets.insert(new_table, {{owner, id}, updated})
+        with :ok <- Validation.validate_source_pattern(updated),
+             :ok <- Validation.validate_effect(updated) do
+          if updated.source != existing.source or updated.direction != existing.direction do
+            # Cross-bucket migration: delete from old, insert into new.
+            # ME-01 — `:ets.insert_new/2` so a colliding `{owner, id}` row
+            # already in the target bucket is NOT silently overwritten;
+            # the caller gets `{:error, :duplicate}` and the source row
+            # stays intact (we only delete from the old bucket on success).
+            {:ok, old_table} = table_for_direction_source(existing.direction, existing.source)
+            {:ok, new_table} = table_for_direction_source(updated.direction, updated.source)
 
-            state2 =
-              state
-              |> unindex_owner(owner, existing.source, id)
-              |> index_owner(owner, updated.source, id)
+            if :ets.insert_new(new_table, {{owner, id}, updated}) do
+              :ets.delete(old_table, {owner, id})
 
-            # Pitfall 7: do NOT touch monitors — same owner pid, existing
-            # monitor ref still valid.
-            {:reply, :ok, state2}
+              state2 =
+                state
+                |> unindex_owner(owner, existing.direction, existing.source, id)
+                |> index_owner(owner, updated.direction, updated.source, id)
+
+              # Pitfall 7: do NOT touch monitors — same owner pid, existing
+              # monitor ref still valid.
+              {:reply, :ok, state2}
+            else
+              {:reply, {:error, :duplicate}, state}
+            end
           else
             # Same bucket: in-place upsert.
-            {:ok, table} = table_for_source(existing.source)
+            {:ok, table} = table_for_direction_source(existing.direction, existing.source)
             :ets.insert(table, {{owner, id}, updated})
             {:reply, :ok, state}
           end
@@ -291,36 +585,77 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   end
 
   # ---------------------------------------------------------------------------
+  # Plan 04B — cursor-write + cursor-delete casts (serialize state mutations)
+  # ---------------------------------------------------------------------------
+
+  @impl GenServer
+  def handle_cast({:cursor_started, _marker, conn_pid, _ctx}, state) do
+    # The cursor + cursor-index ETS rows were ALREADY written inline by
+    # maybe_start_chain (D-01 hot path). This cast monitors the conn pid
+    # so its eventual :DOWN sweeps the leftover cursor rows. HI-03 —
+    # `conns_index` GS-state mirror is gone; the source of truth for
+    # "what cursors does this conn pid have?" is `:ets.match` on
+    # `@cursor_index_table`. ME-05 — `cursor_count` GS-state field is
+    # gone; count_cursors/0 reads `:ets.info(@cursor_table, :size)`.
+    new_conn_monitors =
+      case Map.get(state.conn_monitors, conn_pid) do
+        nil ->
+          ref = Process.monitor(conn_pid)
+          Map.put(state.conn_monitors, conn_pid, ref)
+
+        _existing ->
+          state.conn_monitors
+      end
+
+    {:noreply, %{state | conn_monitors: new_conn_monitors}}
+  end
+
+  def handle_cast({:cursor_deleted, {conn_pid, owner, chain_id}}, state) do
+    # HI-03 — single-key delete. No more MapSet read-modify-write; no
+    # cross-process race. The conn-process inserter wrote
+    # `{{conn_pid, owner, chain_id}}`; this delete removes that exact row.
+    # ME-05 — no cursor_count bookkeeping; the cursor table itself is
+    # the source of truth.
+    :ets.delete(@cursor_index_table, {conn_pid, owner, chain_id})
+    {:noreply, state}
+  end
+
+  # ---------------------------------------------------------------------------
   # Process.monitor cleanup (D-23) — :DOWN handler walks owners_index across
-  # all three source-bucket tables.
+  # all six direction-tagged source-bucket tables. Plan 04B adds a parallel
+  # branch for conn pids: cursor + cursor-index sweep on connection drop.
   # ---------------------------------------------------------------------------
 
   @impl GenServer
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
-    case Map.get(state.monitors, pid) do
-      ^ref ->
-        owned = Map.get(state.owners_index, pid, MapSet.new())
+    # A pid can hold TWO independent monitors (one per role): owner of its
+    # own chains AND conn for some other plugin's chains. Each
+    # `Process.monitor/1` returns a unique ref, so on process death the BEAM
+    # delivers TWO separate `:DOWN` messages — one per ref. We handle each
+    # message with two independent ref checks (instead of a `cond` that
+    # would otherwise pick only the first matching branch) so the code reads
+    # uniformly regardless of which ref arrived first and stays defensive
+    # against future refactors that might collapse the two monitor maps
+    # into one. (PR 19 third-pass INFO-2 — the original WR-09 commit
+    # message attributed a cursor leak to the old `cond`; the actual
+    # semantics are that the two refs arrive separately and the old `cond`
+    # handled both correctly across the two messages. The split-if shape
+    # is still preferred for the defensiveness reason above.)
+    state =
+      if Map.get(state.monitors, pid) == ref do
+        cleanup_owner_down(pid, state)
+      else
+        state
+      end
 
-        Enum.each(owned, fn {source, id} ->
-          {:ok, table} = table_for_source(source)
-          :ets.delete(table, {pid, id})
-        end)
+    state =
+      if Map.get(state.conn_monitors, pid) == ref do
+        cleanup_conn_down(pid, state)
+      else
+        state
+      end
 
-        # Defensive fallback: if the index drifted (shouldn't, but cheap
-        # insurance), match-delete by pid in every table.
-        Enum.each(@all_tables, fn t -> :ets.match_delete(t, {{pid, :_}, :_}) end)
-
-        new_state = %{
-          state
-          | monitors: Map.delete(state.monitors, pid),
-            owners_index: Map.delete(state.owners_index, pid)
-        }
-
-        {:noreply, new_state}
-
-      _ ->
-        {:noreply, state}
-    end
+    {:noreply, state}
   end
 
   def handle_info({:"ETS-TRANSFER", _table, _from, _heir_data}, state) do
@@ -334,10 +669,73 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   # Helpers
   # ---------------------------------------------------------------------------
 
-  defp table_for_source(:line), do: {:ok, @line_table}
-  defp table_for_source(:prompt), do: {:ok, @prompt_table}
-  defp table_for_source(:gmcp), do: {:ok, @gmcp_table}
-  defp table_for_source(_), do: {:error, :invalid_pattern}
+  defp cleanup_owner_down(pid, state) do
+    owned = Map.get(state.owners_index, pid, MapSet.new())
+
+    Enum.each(owned, fn {direction, source, id} ->
+      {:ok, table} = table_for_direction_source(direction, source)
+      :ets.delete(table, {pid, id})
+    end)
+
+    # Defensive fallback: if the index drifted (shouldn't, but cheap
+    # insurance), match-delete by pid in every trigger bucket. Cursor +
+    # cursor-index + chain-skeletons tables have different key shapes
+    # and are swept explicitly below.
+    Enum.each(@trigger_tables, fn t -> :ets.match_delete(t, {{pid, :_}, :_}) end)
+
+    # HI-04 — gather chain ids owned by `pid` from the ETS skeleton table
+    # BEFORE deleting them; we need them for the cursor sweep below.
+    chain_ids_for_owner =
+      :ets.match(@chain_skeletons_table, {{pid, :"$1"}, :_})
+      |> Enum.map(fn [chain_id] -> chain_id end)
+
+    # HI-04 — sweep cursor rows for each chain owned by the dying pid.
+    Enum.each(chain_ids_for_owner, fn chain_id ->
+      :ets.match_delete(@cursor_table, {{:_, pid, chain_id}, :_, :_})
+    end)
+
+    # HI-04 + HI-03 — purge `{*, pid, *}` entries from @cursor_index_table.
+    :ets.match_delete(@cursor_index_table, {{:_, pid, :_}})
+
+    # HI-02 — drop chain skeletons owned by this pid.
+    :ets.match_delete(@chain_skeletons_table, {{pid, :_}, :_})
+
+    %{
+      state
+      | monitors: Map.delete(state.monitors, pid),
+        owners_index: Map.delete(state.owners_index, pid)
+    }
+  end
+
+  # WR-08 — `:ets.info(table, :size)` returns `:undefined` if the table
+  # doesn't exist (handle_continue hasn't run, restart window, etc.).
+  # Floor to 0 so the public `count_cursors/0` spec (`non_neg_integer()`)
+  # holds even in degenerate states.
+  defp ets_size(table) do
+    case :ets.info(table, :size) do
+      :undefined -> 0
+      n when is_integer(n) and n >= 0 -> n
+    end
+  end
+
+  defp cleanup_conn_down(pid, state) do
+    # Plan 04B (D-02) — connection process died; sweep all cursors for it.
+    # HI-03 — cursor-index is keyed by {conn_pid, owner, chain_id}; one
+    # ETS match_delete drops every row whose first key element is the
+    # dying conn pid.
+    :ets.match_delete(@cursor_table, {{pid, :_, :_}, :_, :_})
+    :ets.match_delete(@cursor_index_table, {{pid, :_, :_}})
+
+    Map.update!(state, :conn_monitors, &Map.delete(&1, pid))
+  end
+
+  defp table_for_direction_source(:server, :line), do: {:ok, @server_line_table}
+  defp table_for_direction_source(:server, :prompt), do: {:ok, @server_prompt_table}
+  defp table_for_direction_source(:server, :gmcp), do: {:ok, @server_gmcp_table}
+  defp table_for_direction_source(:client, :line), do: {:ok, @client_line_table}
+  defp table_for_direction_source(:client, :prompt), do: {:ok, @client_prompt_table}
+  defp table_for_direction_source(:client, :gmcp), do: {:ok, @client_gmcp_table}
+  defp table_for_direction_source(_, _), do: {:error, :invalid_pattern}
 
   defp insert_new(table, %Eclipse.Trigger{owner: owner, id: id} = t) do
     case :ets.insert_new(table, {{owner, id}, t}) do
@@ -346,20 +744,65 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     end
   end
 
+  # All chains (length-1 or length-N) write a chain-marker map. Plan 04B's
+  # apply_trigger/4 routes markers through maybe_start_chain/3 which writes a
+  # cursor row keyed by {conn_pid, owner, chain_id}; cursor advance then drives
+  # the M-1 state machine. Length-1 chains complete on their first matching
+  # segment (step_count == 1) — D-03's "fast path" semantics fall out of the
+  # cursor machinery automatically: insert cursor + immediately
+  # complete_chain/5 + delete cursor (the terminator IS the only step).
+  defp insert_chain_row(table, %Eclipse.Chain{} = chain, first_step) do
+    marker = %{
+      __chain__: true,
+      chain_id: chain.id,
+      step_count: chain.step_count,
+      owner: chain.owner,
+      source: first_step.source,
+      direction: chain.direction,
+      pattern: first_step.pattern,
+      effect: chain.effect,
+      notify: chain.notify
+    }
+
+    case :ets.insert_new(table, {{chain.owner, chain.id}, marker}) do
+      true -> :ok
+      false -> {:error, :duplicate}
+    end
+  end
+
+  # find_existing and find_and_delete walk only the 6 direction-tagged
+  # trigger buckets (`@trigger_tables`). The cursor / cursor-index / chain-
+  # skeletons tables have different key shapes (3-tuples / single-pid /
+  # 2-tuples) so `:ets.lookup(table, {owner, id})` would never match —
+  # ME-02 narrowed the iteration to skip those wasted ETS round-trips.
+  # Chain markers (which are NOT %Eclipse.Trigger{}) are skipped in
+  # `find_existing` — it returns only Trigger structs, so update/2 against
+  # a chain-marker key is :not_found. Chains use the
+  # `:eclipse_chain_skeletons` ETS table for their own registration
+  # lifecycle (HI-02).
   defp find_existing(owner, id) do
-    Enum.find_value(@all_tables, :not_found, fn table ->
+    Enum.find_value(@trigger_tables, :not_found, fn table ->
       case :ets.lookup(table, {owner, id}) do
         [{_key, %Eclipse.Trigger{} = t}] -> {:ok, table, t}
-        [] -> nil
+        _ -> nil
       end
     end)
   end
 
+  # find_and_delete returns (direction, source) for the deleted row's bucket
+  # so the caller can update owners_index correctly. ME-02 — iterates the
+  # 6 trigger buckets only.
   defp find_and_delete(owner, id) do
-    Enum.find_value(@all_tables, :not_found, fn table ->
+    Enum.find_value(@trigger_tables, :not_found, fn table ->
       case :ets.take(table, {owner, id}) do
-        [{_key, %Eclipse.Trigger{source: source}}] -> {:ok, source}
-        [] -> nil
+        [{_key, %Eclipse.Trigger{source: source, direction: direction}}] ->
+          {:ok, direction, source}
+
+        [{_key, %{__chain__: true, source: source, direction: direction}}] ->
+          {:ok, direction, source}
+
+        _ ->
+          nil
       end
     end)
   end
@@ -375,14 +818,18 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     end
   end
 
-  defp index_owner(state, pid, source, id) do
+  defp index_owner(state, pid, direction, source, id) do
     owned = Map.get(state.owners_index, pid, MapSet.new())
-    %{state | owners_index: Map.put(state.owners_index, pid, MapSet.put(owned, {source, id}))}
+
+    %{
+      state
+      | owners_index: Map.put(state.owners_index, pid, MapSet.put(owned, {direction, source, id}))
+    }
   end
 
-  defp unindex_owner(state, pid, source, id) do
+  defp unindex_owner(state, pid, direction, source, id) do
     owned = Map.get(state.owners_index, pid, MapSet.new())
-    new_owned = MapSet.delete(owned, {source, id})
+    new_owned = MapSet.delete(owned, {direction, source, id})
 
     if MapSet.size(new_owned) == 0 do
       %{state | owners_index: Map.delete(state.owners_index, pid)}
@@ -392,18 +839,13 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   end
 
   # Phase 05.3 D-25 (IN-05) — demonitor variant for the unregister path.
-  # When the LAST trigger for an owner is unregistered, drop the monitor too:
-  #   1. Process.demonitor(ref, [:flush]) — releases the monitor and drops any
-  #      already-delivered :DOWN message from the mailbox.
-  #   2. Remove the pid from state.monitors.
-  #   3. Remove the pid from state.owners_index (existing behavior).
-  #
+  # When the LAST trigger for an owner is unregistered, drop the monitor too.
   # DO NOT use this from the update/2 cross-bucket path — that path immediately
   # re-indexes the same owner pid via index_owner, and demonitoring here would
-  # orphan the new entry's owner (no monitor would refire on later :DOWN).
-  defp unindex_owner_and_demonitor(state, pid, source, id) do
+  # orphan the new entry's owner.
+  defp unindex_owner_and_demonitor(state, pid, direction, source, id) do
     owned = Map.get(state.owners_index, pid, MapSet.new())
-    new_owned = MapSet.delete(owned, {source, id})
+    new_owned = MapSet.delete(owned, {direction, source, id})
 
     if MapSet.size(new_owned) == 0 do
       case Map.get(state.monitors, pid) do
@@ -423,25 +865,6 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
       %{state | owners_index: Map.put(state.owners_index, pid, new_owned)}
     end
   end
-
-  defp validate_source_pattern(%Eclipse.Trigger{source: s, pattern: %Regex{}})
-       when s in [:line, :prompt],
-       do: :ok
-
-  defp validate_source_pattern(%Eclipse.Trigger{source: :gmcp, pattern: p})
-       when is_binary(p) and byte_size(p) > 0,
-       do: :ok
-
-  defp validate_source_pattern(_), do: {:error, :invalid_pattern}
-
-  defp validate_effect(%Eclipse.Trigger{effect: :none}), do: :ok
-  defp validate_effect(%Eclipse.Trigger{effect: :gag}), do: :ok
-  defp validate_effect(%Eclipse.Trigger{effect: :conditional}), do: :ok
-
-  defp validate_effect(%Eclipse.Trigger{effect: {:replace, fun}}) when is_function(fun, 2),
-    do: :ok
-
-  defp validate_effect(_), do: {:error, :invalid_effect}
 
   # ---------------------------------------------------------------------------
   # Match + apply effect + notify
@@ -489,27 +912,14 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   defp apply_effect(%Eclipse.Trigger{effect: {:replace, fun}, id: id}, seg, captures)
        when is_function(fun, 2) do
     # ⚠ HOT-PATH WARNING (REVIEW REVISION + Eclipse.Triggers.@moduledoc):
-    # `fun` runs on the connection's hot path. Pure functions only. The
-    # chain runner's try/rescue catches raises; blocking IO would stall
-    # the whole connection.
-    #
-    # NOTE (IN-02): `seg` here is `acc` — the ACCUMULATED segment from
-    # process/2's Enum.reduce, not the original segment that was matched
-    # against. This means a {:replace, fn} closure receives the intermediate
-    # result of any earlier :replace effects in the trigger list, not the
-    # original raw text. This is intentional ("last replace wins on text"),
-    # and match decisions always use the original segment (see process/2
-    # comment). Plugin authors writing :replace closures should be aware that
-    # `seg.raw_text` may already be modified by a prior :replace trigger.
+    # `fun` runs on the connection's hot path. Pure functions only.
     case fun.(captures, seg) do
       new_text when is_binary(new_text) ->
         %{seg | raw_text: new_text, stripped_text: new_text}
 
       other ->
         # Phase 05.3 D-18 (WR-05) — non-binary returns from {:replace, fn}
-        # closures fall through to the unchanged segment. Without a log,
-        # authors debugging "my replace trigger isn't firing" had no signal.
-        # Mirrors Chain.run's non-Segment-return warning (chain.ex:75-80).
+        # closures fall through to the unchanged segment with a warning.
         Logger.warning(
           "Eclipse.Middleware.TriggerDispatcher: :replace closure for " <>
             "#{inspect(id)} returned non-binary #{inspect(other)} — segment unchanged"
@@ -517,6 +927,28 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
 
         seg
     end
+  rescue
+    # HI-01 — rescue Elixir :error exceptions from user :replace closures so
+    # a buggy plugin doesn't crash the connection process.
+    e ->
+      Logger.warning(
+        "Eclipse.Middleware.TriggerDispatcher: :replace closure for " <>
+          "#{inspect(id)} raised #{Exception.message(e)} — segment unchanged"
+      )
+
+      seg
+  catch
+    # WR-01 — `rescue` only catches `:error`; `throw` and `exit` from a user
+    # closure would still propagate up and crash the connection process.
+    # Catch both classes here so plugin-isolation holds for ALL three
+    # exception classes.
+    kind, value when kind in [:throw, :exit] ->
+      Logger.warning(
+        "Eclipse.Middleware.TriggerDispatcher: :replace closure for " <>
+          "#{inspect(id)} #{kind} #{inspect(value)} — segment unchanged"
+      )
+
+      seg
   end
 
   defp apply_effect(
@@ -525,26 +957,26 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
          captures
        )
        when is_pid(pid) do
+    # Length-1 trigger: wrap raw regex captures into a single-frame MatchContext
+    # so conditional resolvers see the same handler-surface shape as length-N
+    # chains and arity-4 reactive handlers. Resolvers pattern-match on
+    # `frames` for positional captures or on `merged` for named captures.
+    ctx = %MatchContext{
+      frames: [
+        %Frame{step_index: 1, step: :match, captures: captures, raw_text: seg.raw_text}
+      ]
+    }
+
     case GenServer.call(
            pid,
-           {:resolve_conditional, id, captures, seg},
+           {:resolve_conditional, id, ctx, seg},
            @conditional_timeout
          ) do
       {effect, _new_state} when effect in [:none, :gag] ->
         apply_effect(wrap_resolved_effect(id, source, pid, effect), seg, captures)
 
       {{:replace, _} = effect, _new_state} ->
-        # WR-04: notification is intentionally suppressed here. The
-        # `unless t.effect == :conditional` guard in process/2 (D-01) skips
-        # notify for the top-level :conditional trigger, and the synthetic
-        # trigger passed here carries notify: nil. Plugin authors who register
-        # a :conditional trigger with notify: self() do NOT receive a
-        # {:trigger_match, ...} message when the resolver returns {:replace, fun}.
-        # This is by design: :conditional resolvers run synchronously inside the
-        # GenServer.call (the resolver IS the notification — it receives the
-        # segment directly via {:resolve_conditional, ...}). Async :trigger_match
-        # notification would be double-dispatch and redundant for conditional.
-        # See moduledoc "Conditional resolver" section for the rationale.
+        # WR-04: notification is intentionally suppressed — see moduledoc.
         apply_effect(wrap_resolved_effect(id, source, pid, effect), seg, captures)
 
       other ->
@@ -573,36 +1005,25 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
       seg
   end
 
-  defp apply_effect(%Eclipse.Trigger{effect: :conditional, id: id}, seg, _captures) do
-    # Conditional with no notify pid — degenerate misconfiguration. The
-    # earlier clause requires `is_pid(notify)`; this fallback only fires when
-    # an imperative `Eclipse.Triggers.register/1` registered a :conditional
-    # trigger with `notify: nil`. There is no resolver to call, so the
-    # trigger can never produce an effect. Log so the misconfiguration is
-    # visible; fail open per D-22.
-    #
-    # The declarative `@trigger` macro path always sets `notify: self()`
-    # (D-14), so this clause is unreachable from declarative use. Reachable
-    # only via the imperative API — the place plugin authors are most likely
-    # to make this mistake.
+  # PR 19 third-pass review (BLOCKER) — catchall for malformed effect shapes.
+  # The conditional resolver path at `handle_call({:resolve_conditional, ...})`
+  # accepts `{{:replace, _}, state}` without verifying the second tuple element
+  # is `is_function(_, 2)`. Without this catchall, a resolver returning
+  # `{{:replace, "not_a_fun"}, state}` would recurse through wrap_resolved_effect/4
+  # and hit no apply_effect/3 head — FunctionClauseError, conn process crash.
+  # Mirrors the chain-side catchall at chain_runner.ex `apply_chain_effect(_, _, seg)`.
+  defp apply_effect(%Eclipse.Trigger{effect: other, id: id}, seg, _captures) do
     Logger.warning(
-      "Eclipse.Middleware.TriggerDispatcher: :conditional trigger #{inspect(id)} " <>
-        "registered without a notify pid — cannot resolve, segment unchanged (D-22). " <>
-        "Imperative Eclipse.Triggers.register/1 must supply notify: pid for :conditional effects."
+      "Eclipse.Middleware.TriggerDispatcher: unrecognized effect " <>
+        "#{inspect(other)} for trigger #{inspect(id)} — segment unchanged"
     )
 
     seg
   end
 
-  # Wrap a conditional resolver's returned effect (:gag | {:replace, fn}) into
-  # a synthesised %Eclipse.Trigger{} so apply_effect/3 can pattern-match on the
-  # effect tag and dispatch through the same code path used for non-conditional
-  # triggers — no duplicated effect-application logic. Called only from the
-  # :conditional resolver flow above.
-  #
-  # The struct's pattern field is required by @enforce_keys; we use an empty
-  # binary for :gmcp and an empty regex for line/prompt. The pattern is not
-  # consulted during apply_effect/3, only the effect.
+  # Wrap a conditional resolver's returned effect into a synthesised
+  # %Eclipse.Trigger{} so apply_effect/3 can pattern-match on the effect tag
+  # and dispatch through the same code path used for non-conditional triggers.
   defp wrap_resolved_effect(id, source, owner, effect) do
     %Eclipse.Trigger{
       id: id,
@@ -618,10 +1039,15 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   defp dummy_pattern_for(_other), do: ~r//
 
   # Notification — D-25 cast immediately, regardless of effect outcome.
-  defp notify(%Eclipse.Trigger{notify: nil}, _captures, _seg), do: :ok
+  # Plan 04B (D-09): 5-tuple envelope {:trigger_match, id, captures, seg, conn_pid}.
+  # plugin.ex's existing 4-tuple handle_info clause silently drops the 5-tuple
+  # until Plan 05 lands; Plan 04B's verify suite asserts the 5-tuple shape
+  # directly via assert_receive (no plugin.ex routing).
+  defp notify(%Eclipse.Trigger{notify: nil}, _captures, _seg, _conn_pid), do: :ok
 
-  defp notify(%Eclipse.Trigger{notify: pid, id: id}, captures, seg) when is_pid(pid) do
-    send(pid, {:trigger_match, id, captures, seg})
+  defp notify(%Eclipse.Trigger{notify: pid, id: id}, captures, seg, conn_pid)
+       when is_pid(pid) do
+    send(pid, {:trigger_match, id, captures, seg, conn_pid})
     :ok
   end
 end

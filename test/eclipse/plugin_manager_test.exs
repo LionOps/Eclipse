@@ -300,6 +300,30 @@ defmodule Eclipse.PluginManagerTest do
     assert {:error, :not_loaded} = Eclipse.PluginManager.start(A)
   end
 
+  @tag :plg03
+  test "stop/1 returns {:error, :not_loaded} for a module never loaded" do
+    assert {:error, :not_loaded} = Eclipse.PluginManager.stop(A)
+  end
+
+  @tag :plg03
+  test "ETS-TRANSFER for a stale tid is handled cleanly (D-11 narrowed rescue)" do
+    # Simulate a heir-transfer where the sync :drop_inherited_table path has
+    # already deleted the table. The ETS-TRANSFER handler must rescue
+    # ArgumentError and continue without crashing the manager.
+    pm = Process.whereis(Eclipse.PluginManager)
+    assert is_pid(pm)
+
+    # Create then immediately delete a table to produce a stale tid.
+    tid = :ets.new(:eclipse_test_stale_tid, [:set, :public])
+    :ets.delete(tid)
+
+    send(pm, {:"ETS-TRANSFER", tid, self(), nil})
+
+    # PluginManager must still be alive and responsive.
+    assert is_map(Eclipse.PluginManager.list())
+    assert Process.alive?(pm)
+  end
+
   # ---------------------------------------------------------------------------
   # middleware_chain/1 — sorted [{module, table_or_nil}] for the requested
   # direction. Phase 05.2 Plan 06 (D-20) added this discovery API replacing
@@ -324,10 +348,16 @@ defmodule Eclipse.PluginManagerTest do
              end)
     end
 
-    test "returns empty list for :client when no middleware loaded" do
-      # TriggerDispatcher is direction: [:server], so the client chain is []
-      # when no plugin-loaded middleware exist.
-      assert Eclipse.PluginManager.middleware_chain(:client) == []
+    test "returns the always-on TriggerDispatcher for :client when no middleware loaded (Phase 6 Plan 04A — D-04 bidirectional)" do
+      # Plan 04A made TriggerDispatcher bidirectional (direction: [:server, :client])
+      # so it now appears in BOTH chains automatically. The client chain is no
+      # longer empty when no plugin-loaded middleware exist — it contains the
+      # dispatcher as its single entry.
+      chain = Eclipse.PluginManager.middleware_chain(:client)
+
+      assert Enum.any?(chain, fn {mod, _table} ->
+               mod == Eclipse.Middleware.TriggerDispatcher
+             end)
     end
 
     test "includes a [:server]-direction middleware after loading" do

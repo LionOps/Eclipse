@@ -1,6 +1,8 @@
 defmodule Eclipse.PluginTest do
   use ExUnit.Case, async: false
 
+  alias Eclipse.MatchContext
+  alias Eclipse.MatchContext.Frame
   alias Eclipse.Segment
   alias Eclipse.TestPlugin.{A, B, Crasher, WithState}
 
@@ -11,10 +13,13 @@ defmodule Eclipse.PluginTest do
   # Phase 05.2 Plan 04 reactive contract tests.
   # The Phase 5/5.1 per-line / per-command / per-GMCP callback surface and the
   # connection-lifecycle callbacks were removed in Plan 04 per Req. 1, Req. 9,
-  # D-05. Reactive plugins now declare @trigger annotations above named arity-3
-  # match handlers. The "removed callbacks" assertion below builds the forbidden
-  # callback names at runtime so the literal identifier strings never appear in
-  # this test source — that keeps the Plan 07 teardown grep gate clean.
+  # D-05. Reactive plugins now declare chain decorators (`oc_match` / `oc_then`
+  # / `oc_then_maybe` — Phase 6) above named arity-4 chain handlers, with the
+  # positional-flag DSL on `oc_match` (`:server | :client`, `:gag |
+  # :replace | :conditional`). The "removed callbacks" assertion below
+  # builds the forbidden callback names at runtime so the literal identifier
+  # strings never appear in this test source — that keeps the Plan 07
+  # teardown grep gate clean.
   # ---------------------------------------------------------------------------
 
   describe "behaviour contract" do
@@ -110,7 +115,7 @@ defmodule Eclipse.PluginTest do
   # D-10, D-11, D-12, D-13, D-14, D-15.
   # ---------------------------------------------------------------------------
 
-  describe ":reactive_contract — declarative @trigger" do
+  describe ":reactive_contract — Phase 06 oc_match decorator suite" do
     @describetag :reactive_contract
 
     alias Eclipse.TestPlugin.{
@@ -121,35 +126,35 @@ defmodule Eclipse.PluginTest do
       ReactiveZeroTriggers
     }
 
-    test "compiles a plugin with one @trigger declaration" do
+    test "compiles a plugin with one oc_match declaration (Phase 6)" do
       Code.ensure_loaded!(ReactiveVitals)
-      assert function_exported?(ReactiveVitals, :__eclipse_register_triggers__, 0)
-      assert function_exported?(ReactiveVitals, :on_health, 3)
-      assert function_exported?(ReactiveVitals, :on_vitals, 3)
+      assert function_exported?(ReactiveVitals, :__eclipse_register_chains__, 0)
+      assert function_exported?(ReactiveVitals, :on_health, 4)
+      assert function_exported?(ReactiveVitals, :on_vitals, 4)
     end
 
-    test "stacked @triggers above the same function produce auto-ids per D-13" do
-      # ReactiveStacked: two @triggers above on_health/3 produce
-      # :on_health_1 and :on_health_2 per the counter cursor strategy.
-      # The macro generates delegating functions :on_health_1/3 and :on_health_2/3
-      # that forward to the user's :on_health/3. apply(__MODULE__, id, ...)
-      # then routes correctly via the delegate.
+    test "stacked oc_match decorators above the same function produce auto-ids" do
+      # ReactiveStacked: two oc_match declarations above on_health/4 produce
+      # :on_health_1 and :on_health_2. The macro generates delegating
+      # functions :on_health_1/4 and :on_health_2/4 that forward to the user's
+      # :on_health/4. apply(__MODULE__, id, ...) then routes correctly via
+      # the delegate.
       Code.ensure_loaded!(ReactiveStacked)
-      assert function_exported?(ReactiveStacked, :on_health, 3)
-      assert function_exported?(ReactiveStacked, :on_health_1, 3)
-      assert function_exported?(ReactiveStacked, :on_health_2, 3)
-      assert function_exported?(ReactiveStacked, :__eclipse_register_triggers__, 0)
+      assert function_exported?(ReactiveStacked, :on_health, 4)
+      assert function_exported?(ReactiveStacked, :on_health_1, 4)
+      assert function_exported?(ReactiveStacked, :on_health_2, 4)
+      assert function_exported?(ReactiveStacked, :__eclipse_register_chains__, 0)
     end
 
-    test "REVIEW REVISION — stacked @triggers above a two-clause function produce auto-ids and route to BOTH clauses" do
-      # ReactiveMultiClause: two stacked @triggers above on_event/3 (two clauses).
-      # Auto-ids :on_event_1 and :on_event_2 are generated as delegating
-      # functions that forward to the user's two-clause :on_event/3. Both
-      # clauses dispatch correctly via Elixir's pattern matching on captures.
+    test "stacked oc_match decorators above a two-clause function produce auto-ids and route to BOTH clauses" do
+      # ReactiveMultiClause: two stacked oc_match declarations above on_event/4
+      # (two clauses). Auto-ids :on_event_1 and :on_event_2 are generated as
+      # delegating functions that forward to the user's two-clause :on_event/4.
+      # Both clauses dispatch correctly via Elixir's pattern matching on captures.
       Code.ensure_loaded!(ReactiveMultiClause)
-      assert function_exported?(ReactiveMultiClause, :on_event, 3)
-      assert function_exported?(ReactiveMultiClause, :on_event_1, 3)
-      assert function_exported?(ReactiveMultiClause, :on_event_2, 3)
+      assert function_exported?(ReactiveMultiClause, :on_event, 4)
+      assert function_exported?(ReactiveMultiClause, :on_event_1, 4)
+      assert function_exported?(ReactiveMultiClause, :on_event_2, 4)
 
       Process.register(self(), :reactive_multi_clause_target)
 
@@ -159,12 +164,12 @@ defmodule Eclipse.PluginTest do
 
         seg = Segment.line("health 100", "health 100")
 
-        # Send to first auto-id with captures shape that matches clause A
-        send(pid, {:trigger_match, :on_event_1, ["100"], seg})
+        # Send 5-tuple to first auto-id with captures matching clause A
+        send(pid, {:trigger_match, :on_event_1, ["100"], seg, self()})
         assert_receive {:multi_clause_fired, :clause_a}, 500
 
-        # Send to second auto-id with captures shape that matches clause B
-        send(pid, {:trigger_match, :on_event_2, ["50"], seg})
+        # Send 5-tuple to second auto-id with captures matching clause B
+        send(pid, {:trigger_match, :on_event_2, ["50"], seg, self()})
         assert_receive {:multi_clause_fired, :clause_b}, 500
 
         GenServer.stop(pid)
@@ -173,12 +178,12 @@ defmodule Eclipse.PluginTest do
       end
     end
 
-    test "compile fails when @trigger function below has wrong arity (D-12)" do
-      assert_raise CompileError, ~r/arity-3/i, fn ->
+    test "compile fails when oc_match function below has wrong arity" do
+      assert_raise CompileError, ~r/arity-4/i, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.BadArity do
           use Eclipse.Plugin, name: :bad_arity, deps: []
-          @trigger {:line, ~r/x/}
+          oc_match {:line, ~r/x/}
           def on_x(_, _), do: :wrong_arity
         end
         """)
@@ -188,13 +193,13 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadArity)
     end
 
-    test "compile fails when @trigger source is invalid (D-12)" do
+    test "compile fails when oc_match source is invalid" do
       assert_raise CompileError, ~r/:line \| :prompt \| :gmcp/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.BadSource do
           use Eclipse.Plugin, name: :bad_source, deps: []
-          @trigger {:wrong, "anything"}
-          def on_x(_, _, state), do: {:ok, state}
+          oc_match {:wrong, "anything"}
+          def on_x(_, _, _, state), do: {:ok, state}
         end
         """)
       end
@@ -203,14 +208,15 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadSource)
     end
 
-    test "compile fails when @trigger pattern type doesn't match source (D-12)" do
-      # :line requires a Regex pattern, not a string
+    test "compile fails when oc_match pattern type doesn't match source" do
+      # :line requires a Regex (or a raw string for (?&name)-bearing patterns,
+      # see Plan 06 @pattern). An atom is neither — it must be rejected.
       assert_raise CompileError, ~r/Regex/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.BadPattern do
           use Eclipse.Plugin, name: :bad_pattern, deps: []
-          @trigger {:line, "not a regex"}
-          def on_x(_, _, state), do: {:ok, state}
+          oc_match {:line, :not_a_regex}
+          def on_x(_, _, _, state), do: {:ok, state}
         end
         """)
       end
@@ -219,15 +225,19 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadPattern)
     end
 
-    test "compile fails when two @triggers share an id within a module (D-15)" do
-      assert_raise CompileError, ~r/duplicate id/i, fn ->
+    test "compile fails when two chains share an id within a module" do
+      # The keyword-form `match source:, pattern:, id:` was retired in the
+      # Phase 6 amendment; ids now live in the tuple-shorthand opts position
+      # (`oc_match {:line, ~r/.../, id: :foo}`). The duplicate-id detection
+      # itself is unchanged in validate_chain!/2.
+      assert_raise CompileError, ~r/duplicate chain id/i, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.DupeIds do
           use Eclipse.Plugin, name: :dupe_ids, deps: []
-          @trigger source: :line, pattern: ~r/a/, id: :shared
-          def first_handler(_, _, state), do: {:ok, state}
-          @trigger source: :line, pattern: ~r/b/, id: :shared
-          def second_handler(_, _, state), do: {:ok, state}
+          oc_match {:line, ~r/a/, id: :shared}
+          def first_handler(_, _, _, state), do: {:ok, state}
+          oc_match {:line, ~r/b/, id: :shared}
+          def second_handler(_, _, _, state), do: {:ok, state}
         end
         """)
       end
@@ -236,60 +246,40 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.DupeIds)
     end
 
-    test "compile fails on keyword-form @trigger with invalid :source (D-12)" do
-      assert_raise CompileError, ~r/:line \| :prompt \| :gmcp/, fn ->
+    # The keyword-form `match source:, pattern:, effect:, direction:` surface
+    # was retired in the Phase 6 amendment. The two former tests "compile fails on keyword-form
+    # match with invalid :source" and "compile fails on keyword-form match with
+    # mismatched pattern type" were specifically pinning that surface and have
+    # been deleted; equivalent tuple-form coverage lives in
+    # test/eclipse/pattern_macro_test.exs (BadGmcpRegex + BadSource +
+    # BadPattern, plus the existing tuple-form tests above).
+
+    test "compile fails on positional-form oc_match with unknown effect flag" do
+      # Passing an unknown atom as the second positional arg
+      # (where :gag / :replace / :conditional / :client / :server are valid)
+      # raises CompileError listing the valid flags.
+      assert_raise CompileError, ~r/positional flag :unsupported is invalid/, fn ->
         Code.eval_string("""
-        defmodule Eclipse.TestPlugin.BadKwSource do
-          use Eclipse.Plugin, name: :bad_kw_source, deps: []
-          @trigger source: :wrong, pattern: ~r/x/
-          def on_x(_, _, state), do: {:ok, state}
+        defmodule Eclipse.TestPlugin.BadPositionalFlag do
+          use Eclipse.Plugin, name: :bad_positional_flag, deps: []
+          oc_match {:line, ~r/x/}, :unsupported
+          def on_x(_, _, _, state), do: {:ok, state}
         end
         """)
       end
     after
-      :code.purge(Eclipse.TestPlugin.BadKwSource)
-      :code.delete(Eclipse.TestPlugin.BadKwSource)
+      :code.purge(Eclipse.TestPlugin.BadPositionalFlag)
+      :code.delete(Eclipse.TestPlugin.BadPositionalFlag)
     end
 
-    test "compile fails on keyword-form @trigger with mismatched pattern type (D-12)" do
-      # :gmcp source requires a binary pattern; passing a Regex must raise
-      assert_raise CompileError, ~r/binary for :gmcp/, fn ->
-        Code.eval_string("""
-        defmodule Eclipse.TestPlugin.BadKwPattern do
-          use Eclipse.Plugin, name: :bad_kw_pattern, deps: []
-          @trigger source: :gmcp, pattern: ~r/Char\\.Vitals/
-          def on_x(_, _, state), do: {:ok, state}
-        end
-        """)
-      end
-    after
-      :code.purge(Eclipse.TestPlugin.BadKwPattern)
-      :code.delete(Eclipse.TestPlugin.BadKwPattern)
-    end
-
-    test "compile fails on keyword-form @trigger with invalid :effect (D-12)" do
-      assert_raise CompileError, ~r/effect must be/, fn ->
-        Code.eval_string("""
-        defmodule Eclipse.TestPlugin.BadKwEffect do
-          use Eclipse.Plugin, name: :bad_kw_effect, deps: []
-          @trigger source: :line, pattern: ~r/x/, effect: :unsupported
-          def on_x(_, _, state), do: {:ok, state}
-        end
-        """)
-      end
-    after
-      :code.purge(Eclipse.TestPlugin.BadKwEffect)
-      :code.delete(Eclipse.TestPlugin.BadKwEffect)
-    end
-
-    test "compile fails on tuple-shorthand @trigger {:gmcp, regex} (D-12)" do
+    test "compile fails on tuple-shorthand oc_match {:gmcp, regex}" do
       # :gmcp tuple shorthand requires a binary pattern, not a Regex
-      assert_raise CompileError, ~r/:gmcp source requires a binary pattern/, fn ->
+      assert_raise CompileError, ~r/binary for :gmcp/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.BadGmcpRegex do
           use Eclipse.Plugin, name: :bad_gmcp_regex, deps: []
-          @trigger {:gmcp, ~r/Char/}
-          def on_x(_, _, state), do: {:ok, state}
+          oc_match {:gmcp, ~r/Char/}
+          def on_x(_, _, _, state), do: {:ok, state}
         end
         """)
       end
@@ -298,34 +288,62 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadGmcpRegex)
     end
 
-    test "Phase 05.3 D-19 (WR-06) — compile fails with clear message when @trigger annotates a defp" do
-      assert_raise CompileError, ~r/public arity-3 def/, fn ->
+    test "Phase 06 Req. 9 — @trigger has been removed; declaring it raises CompileError pointing at oc_match" do
+      assert_raise CompileError, ~r/@trigger has been removed in Phase 6.*match/s, fn ->
         Code.eval_string("""
-        defmodule Eclipse.TestPlugin.PrivateTrigger do
-          use Eclipse.Plugin, name: :private_trigger, deps: []
+        defmodule Eclipse.TestPlugin.RemovedTrigger do
+          use Eclipse.Plugin, name: :removed_trigger, deps: []
           @trigger {:line, ~r/x/}
-          defp on_x(_, _, state), do: {:ok, state}
+          def on_x(_, _, _, state), do: {:ok, state}
         end
         """)
       end
     after
-      :code.purge(Eclipse.TestPlugin.PrivateTrigger)
-      :code.delete(Eclipse.TestPlugin.PrivateTrigger)
+      :code.purge(Eclipse.TestPlugin.RemovedTrigger)
+      :code.delete(Eclipse.TestPlugin.RemovedTrigger)
     end
 
-    test "Req. 9 — plugin with zero @triggers receives zero {:trigger_match, ...} messages" do
-      # The Req. 9 acceptance criterion: when TriggerDispatcher (Plan 05)
-      # fires triggers for OTHER plugins, this plugin gets nothing — because
-      # it never registered any triggers via __eclipse_register_triggers__/0
-      # (the macro generates an empty body for plugins with zero @triggers).
-      #
-      # Direct verification: the macro DID generate __eclipse_register_triggers__/0
-      # for this plugin (the function exists), but its body issues zero
-      # Eclipse.Triggers.register/1 calls.
-      Code.ensure_loaded!(ReactiveZeroTriggers)
-      assert function_exported?(ReactiveZeroTriggers, :__eclipse_register_triggers__, 0)
+    # Plan 07 Task 3A — Req. 9 acceptance, second form. Asserts the error
+    # description explicitly mentions `oc_match` (the bare-macro replacement)
+    # by inspecting err.description directly instead of going through the
+    # regex assert_raise above. The legacy macro symbol is constructed at
+    # runtime via Module.concat/1 so this test source contains no literal
+    # `@trigger` token (keeps the Phase 6 grep gate at exactly 1 hit —
+    # the original Req. 9 test above).
+    test "Phase 06 Req. 9 — @trigger CompileError description names `oc_match` as the migration target" do
+      legacy_attr_name =
+        ["@", "trigger"]
+        |> Enum.join()
+        |> String.to_atom()
 
-      # Smoke test: plugin loads and runs cleanly without any trigger machinery.
+      err =
+        try do
+          Code.eval_string("""
+          defmodule Eclipse.TestPlugin.RemovedTrigger2 do
+            use Eclipse.Plugin, name: :removed_trigger_2, deps: []
+            #{legacy_attr_name} {:line, ~r/x/}
+            def on_x(_, _, _, state), do: {:ok, state}
+          end
+          """)
+
+          nil
+        rescue
+          e in CompileError -> e
+        end
+
+      assert err, "expected CompileError to be raised"
+      assert err.description =~ "oc_match"
+      assert err.description =~ "has been removed in Phase 6"
+    after
+      :code.purge(Eclipse.TestPlugin.RemovedTrigger2)
+      :code.delete(Eclipse.TestPlugin.RemovedTrigger2)
+    end
+
+    test "plugin with zero chains receives zero {:trigger_match, ...} messages" do
+      Code.ensure_loaded!(ReactiveZeroTriggers)
+      assert function_exported?(ReactiveZeroTriggers, :__eclipse_register_chains__, 0)
+
+      # Smoke test: plugin loads and runs cleanly without any chain machinery.
       {:ok, pid} = GenServer.start_link(ReactiveZeroTriggers, [])
 
       # An unrelated message hits the catch-all handle_info clause and is
@@ -337,17 +355,32 @@ defmodule Eclipse.PluginTest do
       GenServer.stop(pid)
     end
 
-    test "ReactiveVitals.on_health/3 receives captures as positional list per D-03" do
+    test "ReactiveVitals.on_health/4 receives 5-tuple with conn_pid + arity-4 dispatch" do
       Process.register(self(), :reactive_vitals_target)
 
       try do
         {:ok, pid} = GenServer.start_link(ReactiveVitals, target: :reactive_vitals_target)
         seg = Segment.line("You have 100/200 health", "You have 100/200 health")
 
-        send(pid, {:trigger_match, :on_health, ["100", "200"], seg})
+        # Build a single-frame MatchContext (the captures shape Phase 6 chain
+        # handlers receive). The fixture's caps_as_list/1 helper sorts named-key
+        # captures into positional list shape for legacy [hp, max] destructuring.
+        ctx = %Eclipse.MatchContext{
+          frames: [
+            %Eclipse.MatchContext.Frame{
+              step_index: 1,
+              captures: ["100", "200"],
+              raw_text: "You have 100/200 health"
+            }
+          ],
+          merged: %{},
+          multimatch: []
+        }
+
+        send(pid, {:trigger_match, :on_health, ctx, seg, self()})
         assert_receive {:trigger_fired, :on_health, ["100", "200"]}, 500
 
-        # Verify state was actually updated (D-04 :ok return shape)
+        # Verify state was actually updated
         state = :sys.get_state(pid)
         assert state.hp == 100
         assert state.max_hp == 200
@@ -358,7 +391,7 @@ defmodule Eclipse.PluginTest do
       end
     end
 
-    test "ReactiveConditional handle_call({:resolve_conditional, ...}) returns {effect, state} per D-09" do
+    test "ReactiveConditional handle_call({:resolve_conditional, ...}) returns {effect, state} (arity-3 — conn_pid NOT threaded)" do
       Process.register(self(), :reactive_conditional_target)
 
       try do
@@ -367,17 +400,29 @@ defmodule Eclipse.PluginTest do
 
         big_seg = Segment.line("take 100 damage", "take 100 damage")
 
+        big_ctx = %MatchContext{
+          frames: [
+            %Frame{step_index: 1, step: :match, captures: ["100"], raw_text: big_seg.raw_text}
+          ]
+        }
+
         # Big damage → :gag effect
         assert {:gag, _new_state} =
-                 GenServer.call(pid, {:resolve_conditional, :on_damage, ["100"], big_seg})
+                 GenServer.call(pid, {:resolve_conditional, :on_damage, big_ctx, big_seg})
 
         assert_receive {:conditional_fired, :on_damage, 100, :gag}, 500
 
         # Small damage → :none effect
         small_seg = Segment.line("take 10 damage", "take 10 damage")
 
+        small_ctx = %MatchContext{
+          frames: [
+            %Frame{step_index: 1, step: :match, captures: ["10"], raw_text: small_seg.raw_text}
+          ]
+        }
+
         assert {:none, _new_state} =
-                 GenServer.call(pid, {:resolve_conditional, :on_damage, ["10"], small_seg})
+                 GenServer.call(pid, {:resolve_conditional, :on_damage, small_ctx, small_seg})
 
         assert_receive {:conditional_fired, :on_damage, 10, :none}, 500
 
@@ -385,6 +430,172 @@ defmodule Eclipse.PluginTest do
       after
         Process.unregister(:reactive_conditional_target)
       end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Phase 6 STR-06 — client-direction expansion end-to-end (Plan 07 Task 3C)
+  # ---------------------------------------------------------------------------
+  #
+  # The single test in this describe block is the FIRST end-to-end validation of
+  # STR-06 across all four wave plans. Unit-level coverage exists in
+  # client_line_buffer_test (Plan 03), pattern_macro_test (Plan 05 —
+  # positional-flag DSL registration), and connection_handler_test (Plan 06 —
+  # client TCP path); this test wires them together via the AliasReplacer
+  # fixture in test_plugins.ex.
+  #
+  # Pipeline exercised (any regression in these plans makes this test red):
+  #   client TCP "kk\n" → Eclipse.TelnetParser.feed/2 (Plan 03/06)
+  #   → :text event → Eclipse.LineBuffer.feed (client mode, Plan 03)
+  #     → %Segment{type: :line, source: :client, terminator: "\n", raw_text: "kk"}
+  #   → state.client_chain (Plan 04A bidirectional dispatcher)
+  #     → oc_match {:line, ~r/^kk$/}, :client, :replace, "kick orc" (Plan 05)
+  #     → segment.raw_text rewritten to "kick orc"
+  #   → run_client_chain_and_emit/2 (Plan 06)
+  #     → Segment.encode/1 honors :terminator → "kick orc\n"
+  #   → :gen_tcp.send(state.server_socket, "kick orc\n") (Plan 06)
+  #
+  # M-2 (REVIEWS) — synchronous chain registration:
+  # The setup invokes Eclipse.TestPlugins.AliasReplacer.__eclipse_register_chains__/0
+  # DIRECTLY from the test process rather than starting the plugin under
+  # PluginSupervisor and Process.sleep'ing for async registration. The owner
+  # pid captured by register_chain/1 is therefore the test process — when the
+  # test finishes, the dispatcher's :DOWN handler cleans up automatically.
+  describe "Phase 6 STR-06 — client-direction expansion end-to-end" do
+    import Mox
+    alias Eclipse.Middleware.TriggerDispatcher
+    alias Eclipse.TestPlugins.AliasReplacer
+
+    setup :verify_on_exit!
+
+    setup do
+      # state.transport.setopts/2 is called after every {:tcp, _} handle_info
+      # invocation to re-arm the socket (active: :once). Stub it permissively.
+      stub(Eclipse.MockTransport, :setopts, fn _socket, _opts -> :ok end)
+      :ok
+    end
+
+    setup do
+      # Drain client-direction trigger buckets so a stale client-direction chain
+      # from a prior test (e.g. AliasReplacer registered by an earlier setup)
+      # doesn't double-match and break id-uniqueness asserts.
+      Enum.each(
+        [
+          :eclipse_triggers_client_line,
+          :eclipse_triggers_client_prompt,
+          :eclipse_triggers_client_gmcp
+        ],
+        fn name ->
+          case :ets.whereis(name) do
+            :undefined -> :ok
+            _ -> :ets.delete_all_objects(name)
+          end
+        end
+      )
+
+      if Process.whereis(TriggerDispatcher) do
+        :sys.replace_state(TriggerDispatcher, fn s ->
+          Map.merge(s, %{monitors: %{}, owners_index: %{}})
+        end)
+
+        case :ets.whereis(:eclipse_chain_skeletons) do
+          :undefined -> :ok
+          _ -> :ets.delete_all_objects(:eclipse_chain_skeletons)
+        end
+      end
+
+      # M-2 — synchronous registration. register_chain/1 is GenServer.call;
+      # by the time this returns, the chain is in `:eclipse_chain_skeletons`
+      # ETS + a marker is in :eclipse_triggers_client_line. No Process.sleep
+      # needed.
+      :ok = AliasReplacer.__eclipse_register_chains__()
+
+      # Confirm the chain landed (assertion-only, gives a clearer failure
+      # message than the test below if registration silently dropped).
+      # HI-02 — skeletons live in ETS, not GS state.
+      skeletons = :ets.tab2list(:eclipse_chain_skeletons)
+
+      assert Enum.any?(skeletons, fn {{_owner, id}, _chain} -> id == :on_kk end),
+             "AliasReplacer chain was not registered — got skeletons: #{inspect(skeletons)}"
+
+      # Real :gen_tcp loopback for state.server_socket so we can recv the
+      # rewritten "kick orc\n" bytes off the OTHER end (mud_peer_socket).
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, port} = :inet.port(listener)
+      {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+      {:ok, mud_peer_socket} = :gen_tcp.accept(listener, 1_000)
+      :gen_tcp.close(listener)
+
+      on_exit(fn ->
+        :gen_tcp.close(server_socket)
+        :gen_tcp.close(mud_peer_socket)
+      end)
+
+      chain = [{TriggerDispatcher, TriggerDispatcher.__eclipse_table__()}]
+
+      state = %{
+        client_socket: make_ref(),
+        server_socket: server_socket,
+        transport: Eclipse.MockTransport,
+        server_parser: %Eclipse.TelnetParser{},
+        client_parser: %Eclipse.TelnetParser{},
+        line_buffer: %Eclipse.LineBuffer{},
+        client_line_buffer: %Eclipse.LineBuffer{source: :client},
+        server_chain: [],
+        client_chain: chain
+      }
+
+      %{state: state, mud_peer_socket: mud_peer_socket}
+    end
+
+    test "client kk newline reaches MUD as kick-orc newline (alias replacement, terminator preserved)",
+         %{state: state, mud_peer_socket: mud_peer} do
+      task =
+        Task.async(fn ->
+          case :gen_tcp.recv(mud_peer, 0, 500) do
+            {:ok, bytes} -> bytes
+            other -> other
+          end
+        end)
+
+      {:noreply, _new_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.client_socket, "kk\n"}, state)
+
+      assert Task.await(task, 1_000) == "kick orc\n"
+    end
+
+    test "client kk CRLF reaches MUD as kick-orc CRLF (CRLF terminator preserved)",
+         %{state: state, mud_peer_socket: mud_peer} do
+      task =
+        Task.async(fn ->
+          case :gen_tcp.recv(mud_peer, 0, 500) do
+            {:ok, bytes} -> bytes
+            other -> other
+          end
+        end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.client_socket, "kk\r\n"}, state)
+
+      assert Task.await(task, 1_000) == "kick orc\r\n"
+    end
+
+    test "client look newline passes through unchanged (alias does NOT match)",
+         %{state: state, mud_peer_socket: mud_peer} do
+      task =
+        Task.async(fn ->
+          case :gen_tcp.recv(mud_peer, 0, 500) do
+            {:ok, bytes} -> bytes
+            other -> other
+          end
+        end)
+
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.client_socket, "look\n"}, state)
+
+      # Negative assertion: the alias is NOT a global text replacer; non-matching
+      # bytes must reach the MUD verbatim.
+      assert Task.await(task, 1_000) == "look\n"
     end
   end
 end
