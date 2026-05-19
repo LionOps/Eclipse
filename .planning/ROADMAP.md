@@ -15,6 +15,7 @@ Eclipse is built in ten phases that move from raw TCP byte forwarding up through
 - [x] **Phase 6: Triggers, Aliases & Pattern Matching** — Regex triggers, aliases, proxy commands, multi-line chains, named patterns, and highlighter
 - [ ] **Phase 6.1: Long-running chain controls (INSERTED, REPLAN)** — `cancel_on` bare-macro decorator + `timeout:` chain-root option for `reset_on_prompt: false` chains. The original match_n proposal was obsoleted by the prompt-as-flush change applied in PR 18; cancel_on + timeout: address the opposite case (chains that explicitly span prompts). Cursor ETS row reshape `{key, step_index, ctx}` → `{key, step_index, ctx, timer_ref}` is the largest single change; cancel_on rides on the same reshape so both features land in one cursor migration. NOTE: trigger DSL surface refinement (positional flags + do-block) and MatchContext step-keyed restructure were originally folded into 6.1 (briefly tagged "EXPANDED") but pulled forward as a PR 18 amendment (quick task `260505-itv-phase-6-1-dsl-amendment`) so the in-flight 6.0 review surface stays stable through merge — see STATE.md "Quick Tasks Completed" for amendment status.
 - [ ] **Phase 6.2: Trigger enable/disable + one-shot effects (INSERTED)** — Four-piece runtime control surface for triggers/chains: (1) `Eclipse.Triggers.enable/1,2` + `disable/1,2` + `_all` variants for lifecycle on/off without unregistering; (2) `enabled: false` spec-opt on `oc_match` so combat-only triggers can be declared in place and toggled from lifecycle handlers; (3) `Eclipse.Triggers.gag_once/1,2` + `:gag_once` effect kind for one-shot suppression of the next match (covers the "gag the response from a background query" use case); (4) `Eclipse.Triggers.replace_once/2,3` + `:replace_once` effect kind for one-shot edits. One-shot effects auto-revert to the declared effect on first match via a new `original_effect` field on `%Eclipse.Trigger{}`; declarative `oc_match SPEC, :gag_once | :replace_once` raises CompileError (one-shot effects are runtime-only by definition).
+- [ ] **Phase 6.3: Chain cancellation handler decorator (INSERTED, PROPOSED)** — `on_chain_cancelled do ... end` bare-macro decorator that pairs with a chain `def` and compiles to `handle_info({:chain_cancelled, id, reason}, state)` clauses, co-locating cancellation handling with the chain declaration for all three reasons (`:cancel_on` / `:absolute_timeout` / `:idle_timeout`). Optional module-level `on_chain_cancelled_default` covers cross-cutting policy (logging, telemetry). Pure DSL ergonomics — no runtime change, no new struct fields, no cursor reshape. SPEC Req. 10 default no-op stays intact for plugins that opt out.
 - [ ] **Phase 7: Events, Timers & Hot Reload** — PubSub event system, timer-based scheduling, prompt evaluation loop, and live code reloading
 - [ ] **Phase 8: Client Transport & Command Queuing** — Pluggable client transport protocols and game command queue management
 - [ ] **Phase 9: Combat Intelligence** — Probabilistic state tracking, behavior tree engine, Elixir DSL routes, and runtime overrides
@@ -89,7 +90,41 @@ Cross-cutting constraints:
 - Cursor ETS row reshape: `{key, step_index, ctx}` → `{key, step_index, ctx, timer_ref}`. The reshape is the largest single change; it touches every cursor read/write site in `Eclipse.Middleware.TriggerDispatcher`. cancel_on rides on the same reshape (uses the timer_ref slot only when timeout is set) so both features land in one cursor migration.
 - Conditional chains: `cancel_on` and `timeout:` clear the cursor without invoking the synchronous resolver path (same rule as prompt-flush — `:conditional` chains never fire from non-terminator events).
 
-**Plans**: TBD — planning to follow via `/gsd-spec-phase 6.1` → `/gsd-discuss-phase 6.1` → `/gsd-plan-phase 6.1`.
+**Plans**: 5 plans in 4 waves
+
+Plans:
+
+**Wave 1**
+- [x] 06.1-01-PLAN.md — D-02 `__before_compile__` migration: move `handle_info` / `handle_call` defaults from `__using__/1` to module-end injection; add default no-op `handle_info({:chain_cancelled, _, _}, state)` per SPEC Req. 10; `require Logger` unconditional at top of injected quote (REVIEWS amendment); new `ChainCancelObserver` fixture + 2 tests
+
+**Wave 2** *(blocked on Plan 01 completion — both modify `plugin.ex` quote blocks)*
+- [x] 06.1-02-PLAN.md — DSL surface (Reqs 1, 2, 6, 7 compile-time + D-01 + D-05): extend `%Eclipse.Chain{}` with `:cancel_on`, `:timeout`, `:idle_timeout` fields; add `cancel_on/1` bare-macro + `@eclipse_cancel_on` accumulator; spec-opt key whitelist (folded-in pre-existing-bug fix); `validate_chain!/2` extension for length-N rules + type validation + `:infinity` normalization + implicit-10s default + both-disabled CompileError; non-first-step `timeout:` ignored test (REVIEWS amendment); 13+ new compile-time tests
+
+**Wave 3** *(blocked on Plan 02 — cursor migration depends on `chain.cancel_on` / `chain.timeout` / `chain.idle_timeout` skeleton fields)*
+- [x] 06.1-03-PLAN.md — Cursor ETS row reshape (SPEC Req. 8 / D-03 / D-04): migrate `:ets.insert_new` to 5-tuple at `chain_runner.ex:89`; widen 3 `:ets.match_delete` sites + 4 test pattern-binds in lockstep; introduce unified `delete_cursor/2` helper returning `:deleted | :already_deleted` discriminator (REVIEWS amendment) and cancels both timer slots before `:ets.delete`; migrate `reset_cursors_on_prompt/5` from raw `:ets.delete/2` to unified helper (REVIEWS amendment); `match_delete_with_timer_cancel/2` helper with literal-`:_`-atom `inject_ref_vars/1` guard (REVIEWS amendment); expand `update_cursor`/`advance_cursor` signatures for Plan 05's idle re-arm threading (args accepted but unused in Plan 03); zero behavior change visible to plugins
+
+**Wave 4** *(blocked on Plan 03; Plans 04 and 05 run in parallel — modify different functions in chain_runner.ex / trigger_dispatcher.ex and add different tests; no file overlap beyond shared helper presence)*
+- [x] 06.1-04-PLAN.md — `cancel_on` runtime (SPEC Reqs 1, 3, 4, 5; D-05; Req. 9 `:cancel_on` reason): cursor-walk precedence pass at `trigger_dispatcher.ex:190-220` evaluates cancel patterns BEFORE step advance; `is_nil(chain)` cond arm calls `delete_cursor/2` (REVIEWS amendment); `notify_chain_cancelled/2` + `cancel_match?/3` helpers in ChainRunner; `ChainCancelOn` fixture; 7+ integration tests for OR composition / pass-through / no-cursor no-op / cancel-wins / Req. 9 `:cancel_on` reason / nil-skeleton cleanup
+- [x] 06.1-05-PLAN.md — Timer runtime (SPEC Reqs 6, 7, 9 (`:absolute_timeout` / `:idle_timeout`), 11; D-01 / D-04): `arm_deadline_if_set/2` + `arm_idle_if_set/2` helpers; `maybe_start_chain` initial-arm; `update_cursor` idle re-arm on real advance only (`new_step_index > old_step_index` guard); new `handle_info({:cursor_timeout, key, timer_ref, reason}, state)` clause in dispatcher GS implementing Req. 11 race contract via slot-correlation_ref-vs-message-ref comparison; `notify_chain_cancelled` gated on `:deleted` discriminator from `delete_cursor/2` (REVIEWS amendment, prevents duplicate `:chain_cancelled` race); `corr_ref` / `sa_ref` naming + atomicity comment on multi-element `:ets.update_element` (REVIEWS cosmetic); `ChainTimeout` + `ChainIdleTimeout` fixtures; 11+ integration tests including the synthetic-injection deterministic Req. 11 race test AND the synthetic-interleaving duplicate-notification race test
+
+**Wave 5** *(gap closure; blocked on Plan 05 — both modify the `:cursor_timeout` handler and cursor row shape)*
+- [x] 06.1-06-PLAN.md — Gap closure: cursor row 5-tuple → 6-tuple migration (Decision G-01). Slot 6 = `notify_pid` captured from `chain.notify` at `maybe_start_chain` insert time. `:cursor_timeout` handler emits `{:chain_cancelled, chain_id, reason}` from cached slot 6 without `lookup_skeleton/2`, closing the BL-02 race window where a concurrent owner-:DOWN sweep dropped the skeleton between timer fire and notification. Lockstep widens 3 match-spec sites (unregister L587, cleanup_owner_down L835, cleanup_conn_down L875), 1 insert site, 4 pattern-bind sites, `inject_ref_vars/1`, and 3 test cursor-tuple literals. SPEC.md / CONTEXT.md amended with end-of-file Gap Closure Amendment blocks (additive — original Req. 8 / Req. 9 / D-03 text untouched). +1 BL-02 race regression test via synthetic injection.
+
+**Wave 6** *(gap closure; blocked on Plan 06 — `inject_ref_vars/1` ArgumentError + handler doc-comments assume 6-tuple shape)*
+- [x] 06.1-07-PLAN.md — Gap closure: BL-01 silent-drop documentation (Decision G-02 — no new reason atoms), BL-03 defensive catch-all on `apply_chain_effect_with_notify_flag/3` (Decision G-03), and Decision G-04 warning bundle: WR-04 (`inject_ref_vars/1` → `ArgumentError` with fix-hint), WR-05 (`delete_cursor/2` malformed-key returns `:already_deleted`), WR-02 (notify-before-cancel ordering doc), WR-03 (cursor-resurrection mitigation doc), IN-04 (ghost-timer-on-restart doc). +1 BL-03 test via `ExUnit.CaptureLog`.
+
+**Wave 7** *(gap closure; blocked on Plan 07 — closes the four post-gap-closure REVIEW.md findings that the Plan 06 lockstep 5→6-tuple migration missed; test-side coverage gap that Plan 07's production-side fixes uncovered)*
+- [x] 06.1-08-PLAN.md — Gap closure (Decision G-05): BL-01 (NEW from REVIEW.md) — widen HI-04 unregister-sweep test match-specs at `chain_dispatcher_test.exs:1015,1024` from 5-tuple to 6-tuple shape (the sibling HI-04 :DOWN test was widened by Plan 06; this one was missed); WR-01 — reconcile contradictory `@doc` paragraphs on `match_delete_with_timer_cancel/2` (paragraph 1 still claims 5-tuple + `FunctionClauseError`); WR-02 — update stale "5-tuple cursor row" companion comment to mirror the sibling at L890-893; IN-01 — harden `wait_until/1` (Decision G-05 — Minimal fix: `:timeout` accumulator surfaces missed waits as MatchError instead of vacuous `:ok` pass; root cause of why BL-01 hid undetected). Mutation-test regression-detection proof captured in SUMMARY. Zero production-behavior change (only the WR-01 docstring rewrite touches `lib/` and that is text-only). +0 new tests.
+
+Cross-cutting constraints:
+- D-01 (timeouts ship with safety-net defaults) — Plan 02 (compile-time resolution + new CompileError class) and Plan 05 (runtime arming honors resolved values).
+- D-02 (`__before_compile__` clause migration + new no-op for `:chain_cancelled`) — Plan 01 entirely; Plans 04/05 rely on the no-op clause to silently absorb `:chain_cancelled` in fixtures that don't override.
+- D-03 (5-tuple cursor row, slots 2/3 preserved) — Plan 03 (shape migration) and Plan 05 (timer-ref slots written).
+- D-04 (idle re-arm inside `update_cursor/N`, prior ref threaded down) — Plan 03 (signature expansion, inert) and Plan 05 (body activation).
+- D-05 (cancel_on on `%Eclipse.Chain{}` skeleton + cursor-walk precedence) — Plan 02 (struct field + grouping) and Plan 04 (runtime evaluation).
+- Req. 11 race contract — Plan 05 only (slot-ref vs message-ref comparison in the new `:cursor_timeout` handle_info clause).
+- D-03 amended 2026-05-11 (Plan 06 Gap Closure) — cursor row widens from 5-tuple to 6-tuple; slot 6 = `notify_pid`. SPEC.md + CONTEXT.md carry end-of-file Gap Closure Amendment blocks; original locked text preserved.
+- Req. 9 boundary tightened 2026-05-11 (Plan 06 Gap Closure) — five silent paths enumerated explicitly: natural completion, conn-:DOWN, owner-:DOWN, unregister, prompt-flush. No new reason atoms (Decision G-02). Plan 07 documents the intentional silent-drop at the source sites.
 
 **UAT regression targets**:
 1. Channeled-action chain with `reset_on_prompt: false` + `cancel_on` for the interrupt line: confirm cursor clears + no handler fire when the cancel line arrives.
@@ -139,6 +174,40 @@ Cross-cutting constraints:
 9. Compile-time rejection: a test plugin with `oc_match SPEC, :gag_once` and one with `oc_match SPEC, ..., gag_once: true` both raise `CompileError` pointing at the runtime API.
 
 **Plans**: TBD — planning to follow via `/gsd-spec-phase 6.2` → `/gsd-discuss-phase 6.2` → `/gsd-plan-phase 6.2`.
+
+
+### Phase 6.3: Chain cancellation handler decorator (INSERTED, PROPOSED)
+**Goal**: Co-locate chain cancellation handlers with the chain declaration via a new bare-macro `on_chain_cancelled do ... end` decorator. Authors write reason-specific handlers (`:cancel_on` / `:absolute_timeout` / `:idle_timeout`) adjacent to the chain `def`, compiling to the same `handle_info({:chain_cancelled, id, reason}, state)` clauses the macro pipeline already emits via Phase 6.1's `__before_compile__/1` injection. SPEC Req. 10 default no-op stays intact — plugins without an `on_chain_cancelled` block silently absorb the message exactly as today.
+**Depends on**: Phase 6.1 (`{:chain_cancelled, id, reason}` message contract, default `handle_info` no-op, `__before_compile__/1` clause-injection boundary, sentinel-attribute discriminator pattern from Plan 01). Phase 6.1 must be merged before 6.3 plans. Should not conflict with Phase 6.2 — 6.2 changes the `%Eclipse.Trigger{}` lifecycle surface and the `apply_trigger/4` hot path; 6.3 only adds clauses inside `__before_compile__/1`'s `handle_info` injection pipeline.
+**Inserted**: 2026-05-14. Surfaced post-6.1 ship while reviewing the example DSL in PR #21's body — the three-line `handle_info({:chain_cancelled, :on_channel, :cancel_on | :absolute_timeout | :idle_timeout}, _)` pattern repeats per cancellation-aware chain and lives spatially apart from the chain's `oc_match` / `oc_then` / `cancel_on` decorators. The repetition is cheap; the apartness hurts readability for plugins with many cancellation-aware chains.
+
+**Decisions** *(open — to be locked via `/gsd-spec-phase 6.3` → `/gsd-discuss-phase 6.3`)*:
+
+*DSL surface:*
+- `on_chain_cancelled do ... end` bare-macro decorator immediately above a chain `def`. Same line-claim-cursor approach as `cancel_on` / `oc_match` (via `__on_definition__/6` line metadata). Pairs with the chain by def position, not by explicit `id:`.
+- Inside the `do` block: case-style clauses keyed on `reason` atom. The three SPEC-locked reasons (`:cancel_on` / `:absolute_timeout` / `:idle_timeout`) are accepted; any other atom raises `CompileError` (mirrors `notify_chain_cancelled/2`'s runtime guard's fail-fast invariant).
+- `state` is implicitly bound in each clause. Last expression is the new state. Compiles to `def handle_info({:chain_cancelled, <chain_id>, :cancel_on}, state), do: {:noreply, <expr>}`.
+- `on_chain_cancelled` on a length-1 chain raises `CompileError` (no cursor → no cancellation). Mirrors the `cancel_on` / `timeout:` / `idle_timeout:` length-N rules from 6.1.
+
+*Module-level fallback (open question for discuss-phase):*
+- Second decorator, `on_chain_cancelled_default do ... end`, declared once per module. Fires for any chain that doesn't have its own per-def block. Covers cross-cutting cancellation policy (always-log, always-emit-telemetry) without N near-duplicate per-def blocks.
+- Precedence: per-def block wins; module default fills the gap; SPEC Req. 10 default no-op absorbs when neither is declared.
+- Ship together with 6.3 (avoids follow-up amendment) vs. defer (keeps 6.3 surface minimal). Lock at discuss-phase.
+
+*Compile target:*
+- Per-def block compiles to N `def handle_info({:chain_cancelled, <id>, <reason>}, state), do: ...` clauses appended in `__before_compile__/1` AFTER any author `handle_info` clauses but BEFORE the macro's existing `:chain_cancelled` no-op default (which remains the catch-all for reasons NOT named by the block).
+- Sentinel-attribute discriminator pattern (from 6.1 Plan 01) extends to flag per-chain-id which reasons have author-supplied clauses, so the `__before_compile__/1` pipeline emits correct precedence ordering.
+- Zero runtime change. No new fields on `%Eclipse.Chain{}`. No `:eclipse_chain_cursors` row reshape. No new ETS tables.
+
+**UAT regression targets**:
+1. Per-def block with all three reasons: register a chain with `cancel_on` + `timeout:` + `idle_timeout:`; trigger each cancellation path; confirm the matching reason-clause runs and `state` mutations are observable from a subsequent call.
+2. Per-def block with partial reason coverage (e.g., only `:cancel_on` declared): unhandled reasons (`:absolute_timeout` / `:idle_timeout`) fall through to module default OR Req. 10 no-op; confirm no logger warning, no crash.
+3. Module-level `on_chain_cancelled_default` fallback: chain without its own block fires the module default for all three reasons.
+4. Precedence: chain with BOTH per-def block AND module default — per-def wins for declared reasons; module default fills undeclared reasons; both observed in a single chain via the three cancellation paths.
+5. Compile-time rejection: `on_chain_cancelled` on a length-1 chain raises `CompileError`; `on_chain_cancelled` with an unknown reason atom raises `CompileError` citing the three SPEC-locked reasons.
+6. Backward compatibility: existing 6.1-style plugins (with hand-written `handle_info({:chain_cancelled, ...})` clauses) continue to work unchanged — D-02 author-clause-first matching from 6.1 Plan 01 is preserved.
+
+**Plans**: TBD — planning to follow via `/gsd-spec-phase 6.3` → `/gsd-discuss-phase 6.3` → `/gsd-plan-phase 6.3`.
 
 
 ### Phase 7: Events, Timers & Hot Reload

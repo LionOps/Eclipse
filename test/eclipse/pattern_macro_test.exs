@@ -689,4 +689,511 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.MultiStepConditional)
     end
   end
+
+  # ==========================================================================
+  # Phase 6.1 — cancel_on bare-macro decorator (Task 2 + Task 4a).
+  #
+  # Tests 1-2 verify the macro surface (compiles cleanly; rejects spec-opts);
+  # Tests 3-4 verify the chain skeleton population (Task 4a grouping into
+  # per-chain cancel_on list).
+  # ==========================================================================
+  describe "Phase 6.1 — cancel_on compile-time" do
+    test "cancel_on above a length-N chain compiles (SPEC Req. 1)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.CancelOnLengthN do
+        use Eclipse.Plugin, name: :cancel_on_length_n, deps: []
+        cancel_on {:line, ~r/^stop$/}
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.CancelOnLengthN, :on_ab, 4)
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnLengthN)
+      :code.delete(Eclipse.TestPlugin.CancelOnLengthN)
+    end
+
+    test "cancel_on with spec-opts (arity-2 form) raises CompileError (SPEC Req. 1 / SPEC-AC line 325)" do
+      # `cancel_on {:line, ~r/.../, as: :stop}` is parsed by the macro as
+      # arity-1 with a 3-tuple SPEC. The 3-tuple SPEC carries spec-opts
+      # (`as: :stop`) which are forbidden on cancel_on — the spec-opt
+      # whitelist used by cancel_on rejects EVERY key (cancel_on takes no
+      # spec-opts; effect/`as:`/etc. belong on a separate length-1 chain).
+      #
+      # Implementation detail: cancel_on/1 accepts a 2-tuple OR 3-tuple SPEC
+      # at the macro level (same shape as oc_match), but raises CompileError
+      # at __before_compile__/1 time when the 3-tuple form is seen — OR the
+      # arity-2/arity-3 `cancel_on` macro heads raise at write time. Either
+      # surface produces a CompileError; the test matches either.
+      assert_raise CompileError, ~r/cancel_on takes no spec-opts|cancel_on.*spec-opts/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.CancelOnSpecOpts do
+          use Eclipse.Plugin, name: :cancel_on_spec_opts, deps: []
+          cancel_on {:line, ~r/^stop$/}, :extra
+          oc_match {:line, ~r/^a$/}
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnSpecOpts)
+      :code.delete(Eclipse.TestPlugin.CancelOnSpecOpts)
+    end
+
+    test "cancel_on arity-3 form raises CompileError" do
+      assert_raise CompileError, ~r/cancel_on takes no spec-opts|cancel_on.*spec-opts/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.CancelOnArity3 do
+          use Eclipse.Plugin, name: :cancel_on_arity3, deps: []
+          cancel_on {:line, ~r/^stop$/}, :extra, :flag
+          oc_match {:line, ~r/^a$/}
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnArity3)
+      :code.delete(Eclipse.TestPlugin.CancelOnArity3)
+    end
+
+    test "cancel_on populates chain.cancel_on with [%{source, pattern, modifiers}] entries (Task 4a grouping)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.CancelOnSkeleton do
+        use Eclipse.Plugin, name: :cancel_on_skeleton, deps: []
+        cancel_on {:line, ~r/^stop$/}
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.CancelOnSkeleton, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        assert [%{source: :line, pattern: %Regex{} = pat, modifiers: %{}}] = chain.cancel_on
+        assert Regex.source(pat) == "^stop$"
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnSkeleton)
+      :code.delete(Eclipse.TestPlugin.CancelOnSkeleton)
+    end
+
+    test "two cancel_on lines above the same def produce a 2-element chain.cancel_on list" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.CancelOnTwoLines do
+        use Eclipse.Plugin, name: :cancel_on_two_lines, deps: []
+        cancel_on {:line, ~r/^stop$/}
+        cancel_on {:line, ~r/^abort$/}
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.CancelOnTwoLines, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        assert length(chain.cancel_on) == 2
+        sources = Enum.map(chain.cancel_on, &Regex.source(&1.pattern))
+        assert "^stop$" in sources
+        assert "^abort$" in sources
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnTwoLines)
+      :code.delete(Eclipse.TestPlugin.CancelOnTwoLines)
+    end
+
+    test "cancel_on with :prompt source + Regex pattern compiles (SPEC-AC line 322)" do
+      # SPEC-AC line 321-322 requires cancel_on to compile for all three
+      # sources: :line + Regex (covered by the test at line 701), :prompt + Regex
+      # (this test), and :gmcp + binary (the next test). The macro's
+      # source/pattern parsing path is shared with `oc_match`, which already
+      # accepts {:prompt, Regex.t()} — this test pins the cancel_on equivalent.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.CancelOnPromptSource do
+        use Eclipse.Plugin, name: :cancel_on_prompt_source, deps: []
+        cancel_on {:prompt, ~r/^> $/}
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.CancelOnPromptSource, :on_ab, 4)
+
+      # Round-trip via chain_skeleton to verify the cancel_on entry carries
+      # source: :prompt (parallel to the test at line 763 for :line).
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.CancelOnPromptSource, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        assert [%{source: :prompt, pattern: %Regex{} = pat, modifiers: %{}}] = chain.cancel_on
+        assert Regex.source(pat) == "^> $"
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnPromptSource)
+      :code.delete(Eclipse.TestPlugin.CancelOnPromptSource)
+    end
+
+    test "cancel_on with :gmcp source + binary pattern compiles (SPEC-AC line 322)" do
+      # SPEC-AC line 321-322: cancel_on must compile for {:gmcp, binary}.
+      # The :gmcp source uses a binary pattern (package name string) rather
+      # than a Regex — mirrors the oc_match {:gmcp, "Package.Name"} shape.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.CancelOnGmcpSource do
+        use Eclipse.Plugin, name: :cancel_on_gmcp_source, deps: []
+        cancel_on {:gmcp, "Comm.Channel.Text"}
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.CancelOnGmcpSource, :on_ab, 4)
+
+      # Round-trip via chain_skeleton to verify the cancel_on entry carries
+      # source: :gmcp with the binary pattern preserved verbatim.
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.CancelOnGmcpSource, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        assert [%{source: :gmcp, pattern: "Comm.Channel.Text", modifiers: %{}}] = chain.cancel_on
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnGmcpSource)
+      :code.delete(Eclipse.TestPlugin.CancelOnGmcpSource)
+    end
+
+    test "cancel_on on a length-1 chain raises CompileError (SPEC Req. 2 / SPEC-AC line 324)" do
+      assert_raise CompileError, ~r/cancel_on requires length-N chain/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.CancelOnLength1 do
+          use Eclipse.Plugin, name: :cancel_on_length1, deps: []
+          cancel_on {:line, ~r/^stop$/}
+          oc_match {:line, ~r/^a$/}
+          def on_a(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.CancelOnLength1)
+      :code.delete(Eclipse.TestPlugin.CancelOnLength1)
+    end
+  end
+
+  # ==========================================================================
+  # Phase 6.1 — spec-opt key whitelist (Task 3).
+  # ==========================================================================
+  describe "Phase 6.1 — spec-opt key whitelist" do
+    test "oc_match {SPEC, timeout: 30_000, idle_timeout: 10_000, reset_on_prompt: false} parses" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.SpecOptsAllowed do
+        use Eclipse.Plugin, name: :spec_opts_allowed, deps: []
+        oc_match {:line, ~r/^a$/, timeout: 30_000, idle_timeout: 10_000, reset_on_prompt: false}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.SpecOptsAllowed, :on_ab, 4)
+    after
+      :code.purge(Eclipse.TestPlugin.SpecOptsAllowed)
+      :code.delete(Eclipse.TestPlugin.SpecOptsAllowed)
+    end
+
+    test "oc_match with unknown spec-opt key (typo) raises CompileError naming the offending key" do
+      assert_raise CompileError, ~r/unknown spec-opt.*:timout/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.SpecOptsTypo do
+          use Eclipse.Plugin, name: :spec_opts_typo, deps: []
+          oc_match {:line, ~r/^a$/, timout: 100}
+          def on_a(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.SpecOptsTypo)
+      :code.delete(Eclipse.TestPlugin.SpecOptsTypo)
+    end
+
+    test "oc_match {SPEC, timeout: :infinity} preserves :infinity verbatim in the step" do
+      # Normalization to nil happens in validate_chain!/2 (Task 4b). At Task 3
+      # the step's options keyword carries the atom :infinity verbatim, which
+      # is what oc_match's `Keyword.get(opts, :timeout)` reads.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.SpecOptsInfinity do
+        use Eclipse.Plugin, name: :spec_opts_infinity, deps: []
+        oc_match {:line, ~r/^a$/, timeout: :infinity}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.SpecOptsInfinity, :on_ab, 4)
+    after
+      :code.purge(Eclipse.TestPlugin.SpecOptsInfinity)
+      :code.delete(Eclipse.TestPlugin.SpecOptsInfinity)
+    end
+  end
+
+  # ==========================================================================
+  # Phase 6.1 — timeout / idle_timeout compile-time (Task 4b).
+  # ==========================================================================
+  describe "Phase 6.1 — timeout / idle_timeout compile-time" do
+    test "timeout: on a length-1 chain raises CompileError (SPEC Req. 6 / SPEC-AC line 337)" do
+      assert_raise CompileError, ~r/timeout: requires length-N chain/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.TimeoutLength1 do
+          use Eclipse.Plugin, name: :timeout_length1, deps: []
+          oc_match {:line, ~r/^a$/, timeout: 100}
+          def on_a(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.TimeoutLength1)
+      :code.delete(Eclipse.TestPlugin.TimeoutLength1)
+    end
+
+    test "idle_timeout: on a length-1 chain raises CompileError (SPEC Req. 7 / SPEC-AC line 339)" do
+      assert_raise CompileError, ~r/idle_timeout: requires length-N chain/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.IdleTimeoutLength1 do
+          use Eclipse.Plugin, name: :idle_timeout_length1, deps: []
+          oc_match {:line, ~r/^a$/, idle_timeout: 100}
+          def on_a(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.IdleTimeoutLength1)
+      :code.delete(Eclipse.TestPlugin.IdleTimeoutLength1)
+    end
+
+    test "timeout: 0 raises CompileError matching ~r/must be a positive integer or :infinity/" do
+      assert_raise CompileError, ~r/must be a positive integer or :infinity/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.TimeoutZero do
+          use Eclipse.Plugin, name: :timeout_zero, deps: []
+          oc_match {:line, ~r/^a$/, timeout: 0}
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.TimeoutZero)
+      :code.delete(Eclipse.TestPlugin.TimeoutZero)
+    end
+
+    test "timeout: -1 raises CompileError matching ~r/must be a positive integer or :infinity/" do
+      assert_raise CompileError, ~r/must be a positive integer or :infinity/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.TimeoutNegative do
+          use Eclipse.Plugin, name: :timeout_negative, deps: []
+          oc_match {:line, ~r/^a$/, timeout: -1}
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.TimeoutNegative)
+      :code.delete(Eclipse.TestPlugin.TimeoutNegative)
+    end
+
+    test "timeout: \"foo\" raises CompileError matching ~r/must be a positive integer or :infinity/" do
+      assert_raise CompileError, ~r/must be a positive integer or :infinity/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.TimeoutString do
+          use Eclipse.Plugin, name: :timeout_string, deps: []
+          oc_match {:line, ~r/^a$/, timeout: "foo"}
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.TimeoutString)
+      :code.delete(Eclipse.TestPlugin.TimeoutString)
+    end
+
+    test "idle_timeout: :not_infinity_atom raises CompileError" do
+      assert_raise CompileError, ~r/must be a positive integer or :infinity/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.IdleTimeoutBadAtom do
+          use Eclipse.Plugin, name: :idle_timeout_bad_atom, deps: []
+          oc_match {:line, ~r/^a$/, idle_timeout: :not_infinity_atom}
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.IdleTimeoutBadAtom)
+      :code.delete(Eclipse.TestPlugin.IdleTimeoutBadAtom)
+    end
+
+    test "timeout: :infinity normalizes to nil on resulting chain.timeout" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.TimeoutInfinityNorm do
+        use Eclipse.Plugin, name: :timeout_infinity_norm, deps: []
+        oc_match {:line, ~r/^a$/, timeout: :infinity, idle_timeout: 5_000}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.TimeoutInfinityNorm, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        assert chain.timeout == nil
+        assert chain.idle_timeout == 5_000
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.TimeoutInfinityNorm)
+      :code.delete(Eclipse.TestPlugin.TimeoutInfinityNorm)
+    end
+
+    test "GMCP-rooted length-N chain WITHOUT explicit idle_timeout gets implicit 10_000 default (D-01)" do
+      Code.eval_string(~S"""
+      defmodule Eclipse.TestPlugin.GmcpImplicitIdleDefault do
+        use Eclipse.Plugin, name: :gmcp_implicit_idle_default, deps: []
+        oc_match {:gmcp, "Char.Vitals"}
+        oc_then {:gmcp, "Char.Status"}
+        def on_gv(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.GmcpImplicitIdleDefault, [])
+
+      try do
+        {{^pid, :on_gv}, chain} = chain_skeleton(pid, :on_gv)
+        # :gmcp defaults reset_on_prompt: false → D-01 implicit 10_000 default.
+        assert chain.reset_on_prompt == false
+        assert chain.idle_timeout == 10_000
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.GmcpImplicitIdleDefault)
+      :code.delete(Eclipse.TestPlugin.GmcpImplicitIdleDefault)
+    end
+
+    test ":line-rooted length-N chain with default reset_on_prompt: true skips implicit idle_timeout (D-01)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.LineNoImplicitIdleDefault do
+        use Eclipse.Plugin, name: :line_no_implicit_idle_default, deps: []
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.LineNoImplicitIdleDefault, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        # :line defaults reset_on_prompt: true → NO implicit 10_000 default.
+        assert chain.reset_on_prompt == true
+        assert chain.idle_timeout == nil
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.LineNoImplicitIdleDefault)
+      :code.delete(Eclipse.TestPlugin.LineNoImplicitIdleDefault)
+    end
+
+    test "length-N + reset_on_prompt: false + both timers :infinity raises both-disabled CompileError (D-01 new class)" do
+      assert_raise CompileError,
+                   ~r/opting out of prompt-flush requires at least one armed timer/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.BothTimersDisabled do
+                       use Eclipse.Plugin, name: :both_timers_disabled, deps: []
+                       oc_match {:line, ~r/^a$/, reset_on_prompt: false, timeout: :infinity, idle_timeout: :infinity}
+                       oc_then {:line, ~r/^b$/}
+                       def on_ab(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.BothTimersDisabled)
+      :code.delete(Eclipse.TestPlugin.BothTimersDisabled)
+    end
+
+    test "build_register_calls AST: chain.timeout and chain.idle_timeout reach the skeleton" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.TimerFieldsAst do
+        use Eclipse.Plugin, name: :timer_fields_ast, deps: []
+        oc_match {:line, ~r/^a$/, timeout: 30_000, idle_timeout: 5_000, reset_on_prompt: false}
+        oc_then {:line, ~r/^b$/}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.TimerFieldsAst, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        assert chain.timeout == 30_000
+        assert chain.idle_timeout == 5_000
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.TimerFieldsAst)
+      :code.delete(Eclipse.TestPlugin.TimerFieldsAst)
+    end
+
+    test "non-first-step timeout: / idle_timeout: keys are accepted but never propagate to chain root (review amendment 5)" do
+      # Test 9: proves chain-root timer metadata is sourced ONLY from
+      # first_step.timeout / first_step.idle_timeout. The oc_then's
+      # `timeout: 999` is accepted by the @allowed_spec_opt_keys whitelist
+      # (so validate_spec_opt_keys!/2 does not raise) but never propagates
+      # to the chain-root level. The chain compiles cleanly; the resulting
+      # skeleton's timeout is nil (not 999) and idle_timeout is 5_000.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.NonFirstStepTimerKey do
+        use Eclipse.Plugin, name: :non_first_step_timer_key, deps: []
+        oc_match {:line, ~r/^a$/, reset_on_prompt: false, idle_timeout: 5_000}
+        oc_then {:line, ~r/^b$/, timeout: 999}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.NonFirstStepTimerKey, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        # Non-first-step `timeout: 999` silently ignored at the chain root.
+        assert chain.timeout == nil
+        # First-step `idle_timeout: 5_000` propagates as expected.
+        assert chain.idle_timeout == 5_000
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.NonFirstStepTimerKey)
+      :code.delete(Eclipse.TestPlugin.NonFirstStepTimerKey)
+    end
+  end
 end

@@ -120,6 +120,14 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   @cursor_table :eclipse_chain_cursors
   @cursor_index_table :eclipse_chain_cursor_index
 
+  # IN-03 — the cursor row is a 6-tuple `{key, step_index, ctx,
+  # deadline_slot, idle_slot, notify_pid}` (Phase 6.1 SPEC Req. 8 /
+  # D-03; BL-02 fix per Decision G-01). All three bulk-sweep sites
+  # (unregister / owner-:DOWN / conn-:DOWN) pass the same trailing
+  # `:_, :_, :_, :_, :_` wildcard for slots 2..6 — only the 3-element
+  # cursor key differs. See `cursor_wildcard_match_spec/1` for the
+  # single source of truth.
+
   # HI-02 — chain skeletons live in ETS, not GS state, so the per-segment
   # cursor-walk lookup (`ChainRunner.lookup_skeleton/1`) does NOT take a
   # GenServer hop on the hot path (D-07). Writers (register/unregister/
@@ -189,34 +197,108 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
 
     seg_after_cursors =
       Enum.reduce(cursor_keys, seg_after_bucket, fn {owner, chain_id}, acc_seg ->
+        # Phase 6.1 SPEC Req. 8 / D-03 — 6-tuple cursor row (Gap Closure
+        # 2026-05-11 / BL-02 fix per Decision G-01); trailing
+        # `_deadline_slot, idle_slot, _notify_pid` are slots 4/5/6. Slots
+        # 4/5 are `{correlation_ref, send_after_ref} | nil` (Plan 05 timer
+        # refs). D-04 — bind idle_slot + thread it along with
+        # chain.idle_timeout into advance_cursor/10. Slot 6 (`_notify_pid`)
+        # is the cursor-insert-time cache of `chain.notify` — consumed by
+        # the dispatcher's :cursor_timeout `handle_info` clause for
+        # race-free notification on timer fire. This synchronous cursor-
+        # walk path still uses the skeleton-derived `chain.notify` via
+        # `notify_chain_cancelled/2` because the conn-process ordering
+        # does not suffer the BL-02 race.
         case :ets.lookup(@cursor_table, {conn_pid, owner, chain_id}) do
-          [{_key, step_index, ctx}] ->
+          [{_key, step_index, ctx, _deadline_slot, idle_slot, _notify_pid}] ->
             chain = ChainRunner.lookup_skeleton({owner, chain_id}, @chain_skeletons_table)
 
-            if chain do
-              # WR-05: thread BOTH the original `seg` (used by match_chain_step
-              # for cursor advance decisions — matching against pre-mutation
-              # text so a `:replace` from an earlier trigger in the bucket walk
-              # doesn't change what subsequent cursors see) AND `acc_seg` (the
-              # effect-composed segment that complete_chain applies the chain's
-              # final effect to, so a terminator-step `{:replace, fn}` composes
-              # correctly with bucket-walk mutations).
-              ChainRunner.advance_cursor(
-                {conn_pid, owner, chain_id},
-                step_index,
-                ctx,
-                chain,
-                seg,
-                acc_seg,
-                conn_pid,
-                @cursor_table
-              )
-            else
-              # Skeleton dropped (owner died) — drop cursor too on next sweep.
-              acc_seg
+            cond do
+              # Phase 6.1 review amendment 2 / OpenCode LOW — skeleton has
+              # been dropped (typical: owner died / unregistered) while the
+              # cursor row is still alive. Route through the unified delete
+              # helper so the cursor row is cleaned up immediately rather
+              # than waiting for the next owner :DOWN sweep. delete_cursor/2
+              # returns :already_deleted cleanly if a concurrent path beat
+              # us (Plan 03 review amendment 1's race-safe discriminator).
+              # We discard the return — no notification is sent because
+              # there's no chain skeleton to read .notify from. This MUST
+              # be the first arm so subsequent arms can safely deref
+              # chain.cancel_on.
+              is_nil(chain) ->
+                _ =
+                  ChainRunner.delete_cursor(
+                    {conn_pid, owner, chain_id},
+                    @cursor_table
+                  )
+
+                acc_seg
+
+              # Phase 6.1 WR-01 — chains are direction-uniform (D-05). The
+              # cursor index is keyed by `conn_pid` only (HI-03), so this
+              # enumeration includes cursors of BOTH directions. Skip any
+              # cursor whose chain skeleton's `:direction` does not match
+              # the segment's `:source`. Without this guard, a client-
+              # direction `:line` segment whose text incidentally matches
+              # a server-direction chain's `cancel_on` or current-step
+              # pattern would cancel / advance the server-direction
+              # cursor — violating the documented direction-uniform
+              # contract. The bucket walk above is already direction-
+              # filtered via `Eclipse.Triggers.all_rows_for_source/2`;
+              # this arm carries the same invariant into the cursor walk.
+              chain.direction != seg.source ->
+                acc_seg
+
+              # Phase 6.1 SPEC Req. 5 — cancel wins over step advance.
+              # cancel_on precedence pass per D-05: delete the cursor (helper
+              # cancels both timer slots — inert in Plan 04, load-bearing
+              # after Plan 05), emit {:chain_cancelled, id, :cancel_on}, and
+              # return acc_seg unchanged so the segment passes through to
+              # the prompt sweep AND sibling triggers/chains in the same
+              # dispatcher pass (Req. 3 pass-through). The synchronous conn-
+              # process ordering between delete_cursor and notify means no
+              # race window can interleave a duplicate cancel notification
+              # here, so we discard delete_cursor/2's discriminator —
+              # Plan 05's :cursor_timeout handle_info is the one consumer
+              # of the discriminator.
+              ChainRunner.cancel_match?(chain, seg, ctx) ->
+                _ =
+                  ChainRunner.delete_cursor(
+                    {conn_pid, owner, chain_id},
+                    @cursor_table
+                  )
+
+                ChainRunner.notify_chain_cancelled(chain, :cancel_on)
+                acc_seg
+
+              true ->
+                # WR-05: thread BOTH the original `seg` (used by match_chain_step
+                # for cursor advance decisions — matching against pre-mutation
+                # text so a `:replace` from an earlier trigger in the bucket walk
+                # doesn't change what subsequent cursors see) AND `acc_seg` (the
+                # effect-composed segment that complete_chain applies the chain's
+                # final effect to, so a terminator-step `{:replace, fn}` composes
+                # correctly with bucket-walk mutations).
+                ChainRunner.advance_cursor(
+                  {conn_pid, owner, chain_id},
+                  step_index,
+                  ctx,
+                  chain,
+                  seg,
+                  acc_seg,
+                  conn_pid,
+                  @cursor_table,
+                  idle_slot,
+                  chain.idle_timeout
+                )
             end
 
           [] ->
+            # SPEC Req. 4 — no cursor row means no cancel_on evaluation
+            # happens for this chain on this segment. The cancel_on precedence
+            # pass lives INSIDE the cursor walk per design; this `[]` arm
+            # short-circuits the entire pass for any chain without an active
+            # cursor on this conn_pid.
             acc_seg
         end
       end)
@@ -523,7 +605,33 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
         # rows for the lifetime of the conn pid (lookup_skeleton would
         # return nil after the skeleton was dropped, but the cursor walk
         # never deleted the orphan row).
-        :ets.match_delete(@cursor_table, {{:_, owner, id}, :_, :_})
+        #
+        # Phase 6.1 Gap Closure 2026-05-11 — BL-01 silent-drop documentation
+        # (Decision G-02). Unregister sweep is INTENTIONALLY silent on
+        # `:chain_cancelled` per SPEC Req. 9 amended boundary. The owner
+        # explicitly requested unregistration (handle_call({:unregister, id,
+        # owner}, ...)) — they are aware the chain is going away and don't
+        # need a redundant cancellation notification. Future contributors:
+        # do NOT add a `:unregister` reason atom without re-opening the
+        # SPEC. Decision G-02 deliberately rejected that proposal (see
+        # 06.1-REVIEW.md BL-01 "Fix" alternative). Timer refs (slots 4/5)
+        # are still cancelled via match_delete_with_timer_cancel/2 below —
+        # silent on Req. 9 only, not silent on Req. 8.
+        #
+        # 6-tuple cursor row migration (Phase 6.1 Gap Closure 2026-05-11);
+        # trailing `:_, :_, :_` are deadline_slot + idle_slot + notify_pid.
+        # Slots 4/5 are `{correlation_ref, send_after_ref} | nil` (Plan 05
+        # timer refs). Slot 6 (notify_pid) is wildcarded because
+        # unregister-sweep is intentionally silent on `:chain_cancelled`
+        # per the SPEC Req. 9 amended boundary tightening (Decision G-02 —
+        # unregister is a `:DOWN`-class cleanup, not a cancel). Use
+        # ChainRunner.match_delete_with_timer_cancel/2 (NOT raw
+        # :ets.match_delete) so armed timer refs are cancelled before
+        # deletion.
+        ChainRunner.match_delete_with_timer_cancel(
+          @cursor_table,
+          cursor_wildcard_match_spec({:_, owner, id})
+        )
 
         # HI-04 + HI-03 — sweep the matching cursor-index rows in one ETS
         # round-trip. ME-05 — count is no longer tracked in GS state;
@@ -663,12 +771,137 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     {:noreply, state}
   end
 
+  # Phase 6.1 SPEC Req. 11 — timer-ref race contract.
+  #
+  # Timer messages carry the `corr_ref` (make_ref/0 token) under which they
+  # were armed. The cursor row's slot 4 (for `:absolute_timeout`) or slot 5
+  # (for `:idle_timeout`) holds a `{corr_ref, sa_ref} | nil` tuple. The
+  # handler matches the slot's `corr_ref` against the message's `corr_ref`:
+  #
+  #   * On corr_ref MATCH: this is a genuine fire — call
+  #     `ChainRunner.delete_cursor/2` and on the `:deleted` return, emit
+  #     `{:chain_cancelled, chain_id, reason}` to the cursor-row-cached
+  #     `notify_pid` (slot 6). Gap Closure 2026-05-11 (BL-02 fix per
+  #     Decision G-01) — `notify_pid` was cached at cursor-insert time so
+  #     the emission does not depend on the chain skeleton still existing;
+  #     closes the race window where a concurrent owner-:DOWN could have
+  #     swept the skeleton between this lookup and the emission. On
+  #     `:already_deleted` (concurrent cancel_on / :DOWN / natural
+  #     completion) drop silently to enforce SPEC Req. 9's
+  #     single-notification contract (review amendment 3 / OpenCode
+  #     MEDIUM).
+  #
+  #   * On corr_ref MISMATCH: the slot was re-armed (advance generated
+  #     a new corr_ref) or is now `nil` (delete cleared it). The
+  #     in-flight stale message is dropped silently per SPEC Req. 11.
+  #
+  #   * On `[]` lookup (row already gone): drop silently — the row was
+  #     deleted between `Process.send_after/3` arming and this message
+  #     dispatch, and `Process.cancel_timer/1` lost the race.
+  def handle_info({:cursor_timeout, key, msg_corr_ref, reason}, state)
+      when reason in [:absolute_timeout, :idle_timeout] do
+    case :ets.lookup(@cursor_table, key) do
+      [{^key, _step_idx, _ctx, deadline_slot, idle_slot, notify_pid}] ->
+        slot =
+          case reason do
+            :absolute_timeout -> deadline_slot
+            :idle_timeout -> idle_slot
+          end
+
+        case slot do
+          {^msg_corr_ref, _sa_ref} ->
+            # Gap Closure 2026-05-11 (BL-02 fix per Decision G-01) —
+            # emit {:chain_cancelled, chain_id, reason} from the cached
+            # notify_pid in slot 6 of the cursor row. The chain_id is the
+            # third element of `key` (which is the canonical
+            # `{conn_pid, owner, chain_id}` shape). This bypass of
+            # `ChainRunner.lookup_skeleton/2` + `notify_chain_cancelled/2`
+            # closes the BL-02 race window: a concurrent owner-:DOWN
+            # sweep that drops the skeleton between the cursor lookup and
+            # the notification step can no longer silently lose this
+            # message — the notify_pid was cached at cursor-insert time
+            # and is available even with no chain skeleton.
+            #
+            # The `:deleted | :already_deleted` discriminator (review
+            # amendment 3 / OpenCode MEDIUM) is preserved: only `:deleted`
+            # emits the notification, so a concurrent conn-process
+            # cancel_on path that already deleted the row + already
+            # notified (via `notify_chain_cancelled(chain, :cancel_on)`
+            # at the cursor walk's cancel arm) does NOT trigger a
+            # duplicate emission here.
+            {_conn_pid, _owner, chain_id} = key
+
+            case ChainRunner.delete_cursor(key, @cursor_table) do
+              :deleted ->
+                if is_pid(notify_pid) do
+                  send(notify_pid, {:chain_cancelled, chain_id, reason})
+                end
+
+              :already_deleted ->
+                :ok
+            end
+
+          _ ->
+            # Stale: slot is `nil` (delete already cleared it) OR the
+            # slot's corr_ref differs from the message's (re-armed by
+            # `update_cursor/7` after a real advance). Drop silently
+            # per SPEC Req. 11.
+            :ok
+        end
+
+      [] ->
+        # Cursor already deleted (natural completion / cancel_on /
+        # :DOWN sweep / prompt-flush). Drop silently per Req. 11.
+        :ok
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
 
+  # Phase 6.1 Gap Closure 2026-05-11 — BL-01 silent-drop documentation
+  # (Decision G-02).
+  #
+  # Owner-:DOWN cursor sweep is INTENTIONALLY silent on
+  # `:chain_cancelled` per SPEC Req. 9 amended boundary (see
+  # .planning/phases/06.1-.../06.1-SPEC.md "## SPEC Amendment
+  # 2026-05-11 — Gap Closure" §Req. 9 boundary tightening). The five
+  # silent paths are: natural completion, conn-:DOWN cleanup, owner-
+  # :DOWN cleanup (this site), unregister sweep, and prompt-flush
+  # sweep. The three reasons that DO emit `:chain_cancelled` are
+  # `:cancel_on`, `:absolute_timeout`, `:idle_timeout` only.
+  #
+  # Rationale: the notify target for declarative chains is typically
+  # the owner pid itself (which is already dying when this code runs).
+  # For imperative chains where notify is an external monitor pid, the
+  # message is also correctly dropped per the SPEC's :DOWN exclusion —
+  # owner-death is a connection-level event, not a chain-author
+  # concern. We use match_delete_with_timer_cancel/2 for the bulk
+  # delete so armed timer refs (slots 4/5) are still cancelled per
+  # Req. 8 — silent on Req. 9 only, not silent on Req. 8.
+  #
+  # Future contributors: do NOT add a `:owner_down` reason atom
+  # without re-opening the SPEC. Decision G-02 deliberately rejected
+  # that proposal (see 06.1-REVIEW.md BL-01 "Fix" alternative).
+  #
+  # WR-03 cursor-resurrection window: in the brief interleaving where
+  # a conn process is mid-`maybe_start_chain` (past the bucket lookup
+  # but not yet at `:ets.insert_new`) and inserts a fresh cursor row
+  # AFTER this sweep ran, the new cursor will reference a chain whose
+  # skeleton is about to be deleted in this same handler (the
+  # `:ets.match_delete(@chain_skeletons_table, ...)` call below). The
+  # cursor walk's `is_nil(chain) arm` at trigger_dispatcher.ex (the
+  # first arm of the cond inside the cursor walk's `:ets.lookup`
+  # branch) cleans up the orphan cursor on its next visit. The fix
+  # proposed in REVIEW WR-03 (delete skeletons FIRST, then cursors)
+  # is a valid alternative; the current sequence is preserved because
+  # the cursor-walk `is_nil(chain) arm` already closes the window
+  # observably.
   defp cleanup_owner_down(pid, state) do
     owned = Map.get(state.owners_index, pid, MapSet.new())
 
@@ -690,8 +923,21 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
       |> Enum.map(fn [chain_id] -> chain_id end)
 
     # HI-04 — sweep cursor rows for each chain owned by the dying pid.
+    # 6-tuple cursor row migration (Phase 6.1 Gap Closure 2026-05-11);
+    # trailing `:_, :_, :_` are deadline_slot + idle_slot + notify_pid.
+    # Slots 4/5 are `{correlation_ref, send_after_ref} | nil` (Plan 05
+    # timer refs). Slot 6 (notify_pid) is wildcarded because owner-:DOWN
+    # sweep is intentionally silent on `:chain_cancelled` per the SPEC
+    # Req. 9 amended boundary tightening (Decision G-02 — owner :DOWN is
+    # a `:DOWN`-class cleanup, not a cancel). Use
+    # ChainRunner.match_delete_with_timer_cancel/2 (NOT raw
+    # :ets.match_delete) so armed timer refs are cancelled before
+    # deletion.
     Enum.each(chain_ids_for_owner, fn chain_id ->
-      :ets.match_delete(@cursor_table, {{:_, pid, chain_id}, :_, :_})
+      ChainRunner.match_delete_with_timer_cancel(
+        @cursor_table,
+        cursor_wildcard_match_spec({:_, pid, chain_id})
+      )
     end)
 
     # HI-04 + HI-03 — purge `{*, pid, *}` entries from @cursor_index_table.
@@ -718,12 +964,40 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     end
   end
 
+  # IN-03 — single source of truth for the 6-tuple cursor-row wildcard
+  # match spec used by every bulk cursor sweep (unregister, owner :DOWN,
+  # conn :DOWN). `key_tuple` is the 3-element cursor key
+  # `{conn_pid_or_wildcard, owner_or_wildcard, chain_id_or_wildcard}`
+  # — the caller fixes the slots it needs to match and wildcards the
+  # rest. The trailing five slots (step_index, ctx, deadline_slot,
+  # idle_slot, notify_pid) are always wildcarded for bulk sweeps; slots
+  # 4/5 are rewritten to bound vars by ChainRunner.inject_ref_vars/1 so
+  # armed timer refs can be cancelled before the row is deleted.
+  defp cursor_wildcard_match_spec(key_tuple) when tuple_size(key_tuple) == 3 do
+    {key_tuple, :_, :_, :_, :_, :_}
+  end
+
   defp cleanup_conn_down(pid, state) do
     # Plan 04B (D-02) — connection process died; sweep all cursors for it.
     # HI-03 — cursor-index is keyed by {conn_pid, owner, chain_id}; one
     # ETS match_delete drops every row whose first key element is the
     # dying conn pid.
-    :ets.match_delete(@cursor_table, {{pid, :_, :_}, :_, :_})
+    #
+    # 6-tuple cursor row migration (Phase 6.1 Gap Closure 2026-05-11);
+    # trailing `:_, :_, :_` are deadline_slot + idle_slot + notify_pid
+    # (slot 6 = chain.notify cached at insert; see SPEC.md Req. 8 amended).
+    # Conn-:DOWN sweep is intentionally silent on `:chain_cancelled` per
+    # the SPEC Req. 9 amended boundary (Decision G-02 — conn-:DOWN is a
+    # `:DOWN`-class cleanup, not a cancel). Use
+    # ChainRunner.match_delete_with_timer_cancel/2 so armed timer refs are
+    # cancelled before deletion. The companion match_delete on
+    # @cursor_index_table stays unchanged — the cursor-index table is
+    # key-only and does NOT carry timer refs.
+    ChainRunner.match_delete_with_timer_cancel(
+      @cursor_table,
+      cursor_wildcard_match_spec({pid, :_, :_})
+    )
+
     :ets.match_delete(@cursor_index_table, {{pid, :_, :_}})
 
     Map.update!(state, :conn_monitors, &Map.delete(&1, pid))

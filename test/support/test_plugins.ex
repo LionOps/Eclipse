@@ -486,6 +486,215 @@ defmodule Eclipse.TestPlugins.AliasReplacer do
 end
 
 # ---------------------------------------------------------------------------
+# Phase 06.1 Plan 01 — :chain_cancelled default handle_info fixtures (Req. 10 / D-02)
+# ---------------------------------------------------------------------------
+# Two fixtures exercising the D-02 clause reorder:
+#
+#   * `SilentChainCancel` — minimal `use Eclipse.Plugin` module with ZERO author
+#     `handle_info` clauses. Pins the "silent absorption" acceptance: a plugin
+#     that didn't opt in to chain_cancelled still receives the message without
+#     crashing and without a `:logger` warning, because the macro injects a
+#     default no-op `handle_info({:chain_cancelled, _id, _reason}, state)`
+#     clause from `__before_compile__/1`.
+#
+#   * `ChainCancelObserver` — `use Eclipse.Plugin` module with an AUTHOR-defined
+#     `handle_info({:chain_cancelled, :my_chain, :idle_timeout}, state)` clause
+#     that forwards `:authored_match` to a configured `target` pid. Pins the
+#     "author-clause-first" acceptance: the author's specific pattern matches
+#     ahead of the macro's default no-op (because author clauses live in the
+#     module body, which compiles BEFORE the `__before_compile__`-injected
+#     defaults). Non-matching `:chain_cancelled` reasons (e.g. `:absolute_timeout`)
+#     fall through to the macro default and are silently absorbed.
+
+defmodule Eclipse.TestPlugin.SilentChainCancel do
+  @moduledoc """
+  Phase 6.1 Req. 10 — minimal `use Eclipse.Plugin` fixture with NO author
+  `handle_info` clauses. Used to assert silent absorption of
+  `{:chain_cancelled, _, _}` via the macro-injected default no-op.
+  """
+  use Eclipse.Plugin, name: :test_plugin_silent_chain_cancel, deps: []
+end
+
+defmodule Eclipse.TestPlugin.ChainCancelOn do
+  @moduledoc """
+  Phase 6.1 Plan 04 cancel_on declarative fixture.
+
+  * `eclipse_init(target: pid)` stores the target pid in state so tests
+    can `assert_receive` on observed cancellations / handler fires.
+  * Two `cancel_on {:line, ...}` declarations compose as OR (SPEC Req. 1).
+  * The chain spans two `:line`-rooted steps with `reset_on_prompt: false`
+    so the cursor genuinely lives across events (canonical long-running-
+    chain shape). `idle_timeout: 60_000` is required because
+    `reset_on_prompt: false` without ANY armed timer trips the D-01
+    "both timers disabled" CompileError at the macro layer; 60s is far
+    outside the integration test slack window and so never fires during
+    the tests.
+  * `handle_info({:chain_cancelled, _, reason})` forwards
+    `{:chain_cancelled_observed, reason}` to `state.target` for
+    test-side observation.
+  * `on_vortex/4` (the chain handler) forwards `:handler_fired` to
+    `state.target` if it ever runs — tests can `refute_receive` on it
+    to prove the handler did NOT fire on cancel paths.
+
+  Optional supplemental fixture for declarative cancel_on integration
+  tests; the canonical Plan 04 tests use the imperative
+  `register_chain/1` test helper for finer control over cancel_on /
+  timer values.
+  """
+  use Eclipse.Plugin, name: :test_plugin_chain_cancel_on, deps: []
+
+  cancel_on({:line, ~r/^You stop\.$/})
+  cancel_on({:line, ~r/^You are interrupted\.$/})
+
+  oc_match(
+    {:line, ~r/^You begin channeling Vortex\.$/, reset_on_prompt: false, idle_timeout: 60_000}
+  )
+
+  oc_then({:line, ~r/^Your channel of Vortex completes\.$/})
+
+  def on_vortex(_ctx, _seg, _conn_pid, state) do
+    if state[:target], do: send(state.target, :handler_fired)
+    {:ok, state}
+  end
+
+  @impl GenServer
+  def handle_info({:chain_cancelled, _id, reason}, state) do
+    if state[:target], do: send(state.target, {:chain_cancelled_observed, reason})
+    {:noreply, state}
+  end
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_chain_cancel_on, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+end
+
+defmodule Eclipse.TestPlugin.ChainCancelObserver do
+  @moduledoc """
+  Phase 6.1 Req. 10 / D-02 — `use Eclipse.Plugin` fixture with an author-
+  defined `handle_info({:chain_cancelled, :my_chain, :idle_timeout}, state)`
+  clause. Used to assert that author-defined `handle_info` clauses match
+  AHEAD of the macro-injected default no-op (because the defaults inject
+  from `__before_compile__/1` rather than `__using__/1` after D-02).
+  """
+  use Eclipse.Plugin, name: :test_plugin_chain_cancel_observer, deps: []
+
+  @impl GenServer
+  def handle_info({:chain_cancelled, :my_chain, :idle_timeout}, state) do
+    # WR-03 — use `state[:target]` (lenient) to match the project-wide
+    # convention used by ChainCancelOn / ChainTimeout / ChainIdleTimeout.
+    # `state.target` (strict) raises KeyError if state is constructed
+    # directly without going through `eclipse_init/1`; lenient access
+    # silently no-ops in that case, matching sibling fixtures.
+    if target = state[:target], do: send(target, :authored_match)
+    {:noreply, state}
+  end
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_chain_cancel_observer, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+end
+
+defmodule Eclipse.TestPlugin.ChainTimeout do
+  @moduledoc """
+  Phase 6.1 Plan 05 absolute-timeout declarative fixture (SPEC Req. 6).
+
+  * `oc_match` declares a length-N chain with `timeout: 100` (absolute
+    deadline) and `idle_timeout: :infinity` (idle disabled) so only the
+    absolute timer is armed. `reset_on_prompt: false` keeps the cursor
+    alive across prompts so the absolute timer fires deterministically.
+  * `handle_info({:chain_cancelled, _, reason}, state)` forwards
+    `{:chain_cancelled_observed, reason}` to `state.target` for test-side
+    observation. Tests assert on `:absolute_timeout`.
+  * The terminator pattern is constructed never to match (a sentinel
+    phrase) so the cursor lives until the timer fires.
+
+  Optional supplemental fixture for declarative timer integration tests;
+  the canonical Plan 05 tests use the imperative `register_chain/1`
+  test helper.
+  """
+  use Eclipse.Plugin, name: :test_plugin_chain_timeout, deps: []
+
+  oc_match(
+    {:line, ~r/^You begin meditation\.$/,
+     reset_on_prompt: false, timeout: 100, idle_timeout: :infinity}
+  )
+
+  oc_then({:line, ~r/^Your meditation completes\.$/})
+
+  def on_meditate(_ctx, _seg, _conn_pid, state) do
+    if state[:target], do: send(state.target, :handler_fired)
+    {:ok, state}
+  end
+
+  @impl GenServer
+  def handle_info({:chain_cancelled, _id, reason}, state) do
+    if state[:target], do: send(state.target, {:chain_cancelled_observed, reason})
+    {:noreply, state}
+  end
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_chain_timeout, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+end
+
+defmodule Eclipse.TestPlugin.ChainIdleTimeout do
+  @moduledoc """
+  Phase 6.1 Plan 05 idle-timeout declarative fixture (SPEC Req. 7).
+
+  * `oc_match` declares a length-N chain with `idle_timeout: 100` (re-
+    armable per-frame deadline) and `reset_on_prompt: false` so the
+    cursor lives across prompts and the idle timer fires deterministically
+    when no advance occurs in 100ms.
+  * `handle_info({:chain_cancelled, _, reason}, state)` forwards
+    `{:chain_cancelled_observed, reason}` to `state.target`. Tests
+    assert on `:idle_timeout`.
+
+  Optional supplemental fixture for declarative timer integration tests;
+  the canonical Plan 05 tests use the imperative `register_chain/1`
+  test helper.
+  """
+  use Eclipse.Plugin, name: :test_plugin_chain_idle_timeout, deps: []
+
+  oc_match({:line, ~r/^You begin channeling\.$/, reset_on_prompt: false, idle_timeout: 100})
+  oc_then({:line, ~r/^Your channeling completes\.$/})
+
+  def on_channel(_ctx, _seg, _conn_pid, state) do
+    if state[:target], do: send(state.target, :handler_fired)
+    {:ok, state}
+  end
+
+  @impl GenServer
+  def handle_info({:chain_cancelled, _id, reason}, state) do
+    if state[:target], do: send(state.target, {:chain_cancelled_observed, reason})
+    {:noreply, state}
+  end
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_chain_idle_timeout, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+end
+
+# ---------------------------------------------------------------------------
 # Phase 05.3 D-14 — supervised-start helper for the plugin test sweep (D-12).
 # Wraps Eclipse.PluginSupervisor.start_plugin/2 with a symmetric on_exit
 # stop. Each test gets its own supervised plugin pid owning its ETS table;

@@ -256,6 +256,40 @@ defmodule Eclipse.Plugin do
   # propagates atomically.
   @length_1_only_error_phrase "only valid on length-1 chains"
 
+  # Phase 6.1 Plan 02 — single-source error phrases. Each anchor is matched
+  # by ≥1 test regex in pattern_macro_test.exs; keep all raise sites
+  # referencing these attributes so a future rewording propagates
+  # atomically.
+  @cancel_on_length_n_required_phrase "cancel_on requires length-N chain"
+  @cancel_on_spec_opts_forbidden_phrase "cancel_on takes no spec-opts; effects belong on a separate length-1 chain"
+  # NOTE: stored without backticks around `timeout:` / `idle_timeout:` to keep
+  # the test regex anchor simple (~r/timeout: requires length-N chain/).
+  @timeout_length_n_required_phrase "timeout: requires length-N chain"
+  @idle_timeout_length_n_required_phrase "idle_timeout: requires length-N chain"
+  @timer_value_invalid_phrase "must be a positive integer or :infinity"
+  @both_timers_disabled_phrase "opting out of prompt-flush requires at least one armed timer"
+  @unknown_spec_opt_phrase "unknown spec-opt"
+
+  # Phase 6.1 Plan 02 — spec-opt key whitelist for `oc_match` / `oc_then` /
+  # `oc_then_maybe`. Any key NOT in this list raises CompileError via
+  # `validate_spec_opt_keys!/2` (called from `normalize_tuple_step!/6`).
+  # `:repeating`, `:multimatch`, `:context` are step-level modifiers;
+  # `:id`, `:as`, `:reset_on_prompt`, `:timeout`, `:idle_timeout` are
+  # chain-root metadata when used on the FIRST step (validate_chain!/2
+  # enforces the chain-root-only semantic). Phase 6.2 will extend this
+  # whitelist when it lands; no pre-reservation needed per project
+  # no-back-compat rule (memory: project_no_backcompat_milestone_1.md).
+  @allowed_spec_opt_keys [
+    :repeating,
+    :multimatch,
+    :context,
+    :id,
+    :as,
+    :reset_on_prompt,
+    :timeout,
+    :idle_timeout
+  ]
+
   # -------------------------------- oc_match ----------------------------------
 
   @doc """
@@ -474,6 +508,52 @@ defmodule Eclipse.Plugin do
       description: "oc_then_maybe accepts no positional flags; got #{inspect(flag)}"
   end
 
+  # -------------------------------- cancel_on ---------------------------------
+
+  # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/:eclipse_then/
+  # :eclipse_then_maybe (D-05). cancel_on declarations attach to the
+  # nearest-below def's chain as chain-level metadata (NOT as in-chain steps).
+  # cancel_on is FORBIDDEN on length-1 chains (SPEC Req. 2 / D-05) —
+  # validate_chain!/2 enforces this at compile time. spec-opts are FORBIDDEN
+  # on cancel_on (SPEC Req. 1) — declaring them is unambiguous user error,
+  # so the arity-2/arity-3 forms always raise CompileError.
+
+  @doc """
+  Declare a chain-level cancel pattern. The cursor is cancelled if any
+  cancel_on pattern matches a frame between cursor-write and terminator
+  match. cancel_on inherits direction from the chain root and accepts
+  NO positional flags or spec-opts.
+
+  cancel_on requires a length-N (multi-step) chain — declaring it on a
+  length-1 chain raises `CompileError`. Multiple cancel_on lines on the
+  same chain compose as OR (any match cancels).
+
+  Spec-opts (`as:`, `reset_on_prompt:`, etc.) belong on the chain's root
+  `oc_match` or on a separate length-1 chain for cancel-line side
+  effects — `cancel_on` itself takes only `{source, pattern}`.
+  """
+  defmacro cancel_on(spec) do
+    emit_decorator(:eclipse_cancel_on, spec, [], __CALLER__.line)
+  end
+
+  defmacro cancel_on(_spec, _flag_or_opts) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@cancel_on_spec_opts_forbidden_phrase}; declare a separate length-1 chain " <>
+          "for cancel-line side-effects"
+  end
+
+  defmacro cancel_on(_spec, _flag, _value) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@cancel_on_spec_opts_forbidden_phrase}; declare a separate length-1 chain " <>
+          "for cancel-line side-effects"
+  end
+
   # ----------------------------- helpers --------------------------------------
 
   # Translate the arity-2 single positional flag into a flags keyword list.
@@ -569,7 +649,14 @@ defmodule Eclipse.Plugin do
           oc_then: 2,
           oc_then: 3,
           oc_then_maybe: 1,
-          oc_then_maybe: 2
+          oc_then_maybe: 2,
+          # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
+          # :eclipse_then/:eclipse_then_maybe (D-05). Arities 2 and 3 are
+          # importable so user typos hit the friendly CompileError path
+          # ("cancel_on takes no spec-opts") instead of "no such import".
+          cancel_on: 1,
+          cancel_on: 2,
+          cancel_on: 3
         ]
 
       @eclipse_name Keyword.get(unquote(opts), :name) || __MODULE__
@@ -592,13 +679,27 @@ defmodule Eclipse.Plugin do
       Module.register_attribute(__MODULE__, :eclipse_match, accumulate: true)
       Module.register_attribute(__MODULE__, :eclipse_then, accumulate: true)
       Module.register_attribute(__MODULE__, :eclipse_then_maybe, accumulate: true)
+      # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
+      # :eclipse_then/:eclipse_then_maybe (D-05).
+      Module.register_attribute(__MODULE__, :eclipse_cancel_on, accumulate: true)
       Module.register_attribute(__MODULE__, :pattern, accumulate: true)
       Module.register_attribute(__MODULE__, :eclipse_decorator_groups, accumulate: true)
+
+      # Phase 6.1 D-02 — set by `__on_definition__/6` when the user defines a
+      # `handle_info/2` or `handle_call/3` clause in the module body.
+      # `__before_compile__/1` reads these flags to decide between
+      # `defoverridable + def` (replace `use GenServer` default) and bare
+      # `def` (append additional clauses in source order after user's).
+      Module.put_attribute(__MODULE__, :eclipse_user_defined_handle_info, false)
+      Module.put_attribute(__MODULE__, :eclipse_user_defined_handle_call, false)
 
       Module.put_attribute(__MODULE__, :eclipse_decorator_claimed, %{
         eclipse_match: 0,
         eclipse_then: 0,
-        eclipse_then_maybe: 0
+        eclipse_then_maybe: 0,
+        # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
+        # :eclipse_then/:eclipse_then_maybe (D-05).
+        eclipse_cancel_on: 0
       })
 
       @on_definition Eclipse.Plugin
@@ -711,64 +812,16 @@ defmodule Eclipse.Plugin do
       end
 
       # ------------------------------------------------------------------
-      # handle_info({:trigger_match, id, captures, segment, conn_pid}, state) — D-09
-      # Phase 06 arity-4 dispatch (5-tuple notify envelope from
-      # Eclipse.Middleware.TriggerDispatcher's notify/4).
+      # handle_info / handle_call default clauses (D-09 trigger_match router,
+      # SPEC Req. 10 :chain_cancelled no-op, catch-all, :resolve_conditional
+      # resolver) are NO LONGER injected from `__using__/1` — they are
+      # appended at module end via `__before_compile__/1` (Phase 6.1 D-02).
+      # This re-ordering lets author-defined `handle_info`/`handle_call`
+      # clauses in the plugin module body match AHEAD of the framework
+      # defaults: prior to D-02 they were silently shadowed because Elixir
+      # matches `def`-clause heads in source order, and `__using__/1`-
+      # injected clauses appeared at the TOP of the user's module.
       # ------------------------------------------------------------------
-      @impl GenServer
-      def handle_info(
-            {:trigger_match, id, captures, %Eclipse.Segment{} = segment, conn_pid},
-            state
-          )
-          when is_pid(conn_pid) or is_nil(conn_pid) do
-        case apply(__MODULE__, id, [captures, segment, conn_pid, state]) do
-          {:ok, new_state} ->
-            {:noreply, new_state}
-
-          other ->
-            Logger.warning(
-              "#{__MODULE__}: trigger handler #{inspect(id)} returned " <>
-                "#{inspect(other)} — state unchanged"
-            )
-
-            {:noreply, state}
-        end
-      end
-
-      # Catch-all — preserves backward compatibility with stray messages.
-      def handle_info(_msg, state), do: {:noreply, state}
-
-      # ------------------------------------------------------------------
-      # handle_call({:resolve_conditional, id, ctx, seg}, _from, state)
-      # — arity-3 dispatch. `ctx` is a %Eclipse.MatchContext{} (unified shape
-      # across length-1 triggers and length-N chains; resolvers pattern-match
-      # on `frames` for positional captures or on `merged` for named
-      # captures). Conditional resolvers run synchronously and do NOT receive
-      # conn_pid (WARNING dim 7) — that is the only arity asymmetry with the
-      # async arity-4 reactive handlers.
-      # ------------------------------------------------------------------
-      @impl GenServer
-      def handle_call(
-            {:resolve_conditional, id, ctx, %Eclipse.Segment{} = seg},
-            _from,
-            state
-          ) do
-        case apply(__MODULE__, id, [ctx, seg, state]) do
-          {effect, new_state} when effect in [:none, :gag] ->
-            {:reply, {effect, new_state}, new_state}
-
-          {{:replace, _} = effect, new_state} ->
-            {:reply, {effect, new_state}, new_state}
-
-          other ->
-            Logger.warning(
-              "#{__MODULE__}: conditional handler #{inspect(id)} returned " <>
-                "#{inspect(other)} — falling back to :none (D-22)"
-            )
-
-            {:reply, {:none, state}, state}
-        end
-      end
 
       # ------------------------------------------------------------------
       # defoverridable — plugin-overridable functions.
@@ -826,24 +879,47 @@ defmodule Eclipse.Plugin do
               "instead. See `lib/eclipse/plugin.ex` @moduledoc."
     end
 
+    # Phase 6.1 D-02 — track whether the user defined any `handle_info/2` or
+    # `handle_call/3` clauses in the module body. `__before_compile__/1`
+    # consults these flags to decide whether to re-declare those callbacks
+    # `defoverridable` (no user def → replace `use GenServer` default) or
+    # to simply append additional clauses (user def → source-order match).
+    arity = length(args)
+
+    cond do
+      name == :handle_info and arity == 2 ->
+        Module.put_attribute(env.module, :eclipse_user_defined_handle_info, true)
+
+      name == :handle_call and arity == 3 ->
+        Module.put_attribute(env.module, :eclipse_user_defined_handle_call, true)
+
+      true ->
+        :ok
+    end
+
     # Per-kind claim cursors. Each accumulator's pending slice is what was
     # added since the last def claimed.
+    # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
+    # :eclipse_then/:eclipse_then_maybe (D-05).
     claimed =
       Module.get_attribute(env.module, :eclipse_decorator_claimed) ||
-        %{eclipse_match: 0, eclipse_then: 0, eclipse_then_maybe: 0}
+        %{eclipse_match: 0, eclipse_then: 0, eclipse_then_maybe: 0, eclipse_cancel_on: 0}
 
     raw_match = Module.get_attribute(env.module, :eclipse_match) || []
     raw_then = Module.get_attribute(env.module, :eclipse_then) || []
     raw_then_maybe = Module.get_attribute(env.module, :eclipse_then_maybe) || []
+    raw_cancel_on = Module.get_attribute(env.module, :eclipse_cancel_on) || []
 
     new_match_count = length(raw_match)
     new_then_count = length(raw_then)
     new_then_maybe_count = length(raw_then_maybe)
+    new_cancel_on_count = length(raw_cancel_on)
 
     pending =
       new_match_count - claimed.eclipse_match +
         (new_then_count - claimed.eclipse_then) +
-        (new_then_maybe_count - claimed.eclipse_then_maybe)
+        (new_then_maybe_count - claimed.eclipse_then_maybe) +
+        (new_cancel_on_count - claimed.eclipse_cancel_on)
 
     if pending > 0 do
       Module.put_attribute(
@@ -855,7 +931,8 @@ defmodule Eclipse.Plugin do
       Module.put_attribute(env.module, :eclipse_decorator_claimed, %{
         eclipse_match: new_match_count,
         eclipse_then: new_then_count,
-        eclipse_then_maybe: new_then_maybe_count
+        eclipse_then_maybe: new_then_maybe_count,
+        eclipse_cancel_on: new_cancel_on_count
       })
     end
 
@@ -877,6 +954,12 @@ defmodule Eclipse.Plugin do
     raw_match = Enum.reverse(Module.get_attribute(env.module, :eclipse_match) || [])
     raw_then = Enum.reverse(Module.get_attribute(env.module, :eclipse_then) || [])
     raw_then_maybe = Enum.reverse(Module.get_attribute(env.module, :eclipse_then_maybe) || [])
+    # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
+    # :eclipse_then/:eclipse_then_maybe (D-05). Read here so Stage 2.5 below
+    # (Task 4a's `group_cancel_on_by_chain!/3`) can partition entries by
+    # def-line range. cancel_on entries are NOT added to `tagged` — they are
+    # chain-level metadata, not in-chain steps.
+    raw_cancel_on = Enum.reverse(Module.get_attribute(env.module, :eclipse_cancel_on) || [])
 
     raw_groups = Enum.reverse(Module.get_attribute(env.module, :eclipse_decorator_groups) || [])
 
@@ -899,8 +982,52 @@ defmodule Eclipse.Plugin do
     # >= prev_def_line and < this def_line.
     chain_groups = build_chain_groups!(env, raw_groups, sorted_tagged)
 
+    # Stage 2.5: Phase 6.1 — partition cancel_on entries by chain using the
+    # SAME def-line walk used in Stage 2 (build_chain_groups!) and attach the
+    # resulting per-def cancel_on list to each chain. cancel_on entries are
+    # chain-level metadata (NOT in-chain steps), so they get their own
+    # grouping path. For defs with multiple chains (multiple oc_match groups
+    # under one def), every cancel_on declared between the previous def's
+    # boundary and this def's boundary attaches to ALL chains of this def —
+    # the multi-chain-per-def case is rare and the cancel-pattern semantics
+    # naturally apply per-chain at runtime (each chain has its own cursor).
+    cancel_on_by_def = group_cancel_on_by_def!(raw_groups, raw_cancel_on)
+
+    # IN-01 — surface orphan `cancel_on` declarations at compile time.
+    # `cancel_on` is grouped by the def-line walk in
+    # group_cancel_on_by_def!/2 — entries are attached to a def_name even
+    # if that def has no `oc_match` chain root. attach_cancel_on_to_chains
+    # then silently drops orphans (the def_name is not in chain_groups, so
+    # no chain ever sees the entries). Raise a CompileError instead of
+    # silently dropping — silently-dropped cancel_on is an unusual
+    # authoring mistake but the silence makes the misconfiguration hard
+    # to diagnose.
+    chain_def_names = MapSet.new(chain_groups, & &1.def_name)
+
+    orphan_defs =
+      for {def_name, entries} <- cancel_on_by_def,
+          entries != [],
+          def_name not in chain_def_names,
+          do: def_name
+
+    if orphan_defs != [] do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "`cancel_on` declared above #{inspect(orphan_defs)} but no `oc_match` chain root " <>
+            "is attached to that def in #{inspect(env.module)}. `cancel_on` is chain-level " <>
+            "metadata and requires at least one `oc_match` on the same def to bind to."
+    end
+
+    chain_groups = attach_cancel_on_to_chains(chain_groups, cancel_on_by_def)
+
     # Stage 3: substitute (?&name) per pattern_registry; recompile regexes.
     chain_groups = Enum.map(chain_groups, &substitute_patterns!(&1, pattern_registry, env))
+    # Also substitute (?&name) inside cancel_on patterns (Phase 6.1) and
+    # recompile regexes the same way Stage 3 does for in-chain steps.
+    chain_groups =
+      Enum.map(chain_groups, &substitute_cancel_on_patterns!(&1, pattern_registry, env))
 
     # Stage 3.5 (Task 2 amendment): assign step names. First step → :match;
     # subsequent → `:<kind>_<n>` (n is 1-based count of that kind in the
@@ -925,12 +1052,135 @@ defmodule Eclipse.Plugin do
     delegate_defs = build_delegate_defs(chain_groups)
     register_calls = build_register_calls(chain_groups)
 
+    # D-02 — for each callback we inject, check whether the user's module body
+    # ALREADY defined it. The `use GenServer` injection marks
+    # `handle_info/2` and `handle_call/3` as overridable; whether a user def
+    # consumed that overridable-ness changes how we must inject our defaults.
+    #
+    # If the user DID NOT define the callback: the `use GenServer` default is
+    # still in place AND still overridable, so we must call
+    # `defoverridable callback: arity` before our `def` head to REPLACE the
+    # GenServer default (Elixir's `__before_compile__` injection does not
+    # auto-consume the `use GenServer` overridable-state). Our injected
+    # clauses then become the sole definitions.
+    #
+    # If the user DID define the callback: the user's def already consumed
+    # the GenServer default. Our `def` heads then APPEND additional clauses
+    # in source order AFTER the user's — exactly what D-02 requires for the
+    # author-clause-first acceptance.
+    #
+    # `Module.defines?/3` cannot distinguish user defs from the `use GenServer`
+    # default (both return `true`). We use sentinel attributes set by
+    # `__on_definition__/6` instead — see :eclipse_user_defined_handle_info /
+    # :eclipse_user_defined_handle_call.
+    user_defined_handle_info? =
+      Module.get_attribute(env.module, :eclipse_user_defined_handle_info) == true
+
+    user_defined_handle_call? =
+      Module.get_attribute(env.module, :eclipse_user_defined_handle_call) == true
+
+    handle_info_overridable_ast =
+      if user_defined_handle_info? do
+        []
+      else
+        [quote(do: defoverridable(handle_info: 2))]
+      end
+
+    handle_call_overridable_ast =
+      if user_defined_handle_call? do
+        []
+      else
+        [quote(do: defoverridable(handle_call: 3))]
+      end
+
     quote do
       unquote_splicing(delegate_defs)
 
       def __eclipse_register_chains__ do
         unquote_splicing(register_calls)
         :ok
+      end
+
+      # Phase 6.1 — unconditional require so the appended Logger.warning/1
+      # calls always resolve (review amendment 4 / OpenCode MEDIUM). MUST be
+      # the FIRST statement after __eclipse_register_chains__/0 in the
+      # __before_compile__/1 quote block — the three appended clauses below
+      # unconditionally call Logger.warning/1, so the require is load-bearing
+      # in EVERY plugin module regardless of whether the plugin already
+      # requires Logger elsewhere. No grep-then-decide branch.
+      require Logger
+
+      # D-02 — re-establish `defoverridable` ONLY when the user did NOT
+      # define the callback. When the user did define it, our defs APPEND
+      # clauses (source-order match: user clause first, our defaults after).
+      unquote_splicing(handle_info_overridable_ast)
+      unquote_splicing(handle_call_overridable_ast)
+
+      # ------------------------------------------------------------------
+      # Moved from __using__/1 per CONTEXT.md D-02.
+      # handle_info({:trigger_match, id, captures, segment, conn_pid}, state) — D-09
+      # Phase 06 arity-4 dispatch (5-tuple notify envelope from
+      # Eclipse.Middleware.TriggerDispatcher's notify/4).
+      # ------------------------------------------------------------------
+      @impl GenServer
+      def handle_info(
+            {:trigger_match, id, captures, %Eclipse.Segment{} = segment, conn_pid},
+            state
+          )
+          when is_pid(conn_pid) or is_nil(conn_pid) do
+        case apply(__MODULE__, id, [captures, segment, conn_pid, state]) do
+          {:ok, new_state} ->
+            {:noreply, new_state}
+
+          other ->
+            Logger.warning(
+              "#{__MODULE__}: trigger handler #{inspect(id)} returned " <>
+                "#{inspect(other)} — state unchanged"
+            )
+
+            {:noreply, state}
+        end
+      end
+
+      # Phase 6.1 Req. 10 — default no-op for :chain_cancelled; author-defined
+      # clauses in the module body match first per D-02.
+      def handle_info({:chain_cancelled, _id, _reason}, state), do: {:noreply, state}
+
+      # Moved from __using__/1 per CONTEXT.md D-02.
+      # Catch-all — preserves backward compatibility with stray messages.
+      def handle_info(_msg, state), do: {:noreply, state}
+
+      # ------------------------------------------------------------------
+      # Moved from __using__/1 per CONTEXT.md D-02.
+      # handle_call({:resolve_conditional, id, ctx, seg}, _from, state)
+      # — arity-3 dispatch. `ctx` is a %Eclipse.MatchContext{} (unified shape
+      # across length-1 triggers and length-N chains; resolvers pattern-match
+      # on `frames` for positional captures or on `merged` for named
+      # captures). Conditional resolvers run synchronously and do NOT receive
+      # conn_pid (WARNING dim 7) — that is the only arity asymmetry with the
+      # async arity-4 reactive handlers.
+      # ------------------------------------------------------------------
+      @impl GenServer
+      def handle_call(
+            {:resolve_conditional, id, ctx, %Eclipse.Segment{} = seg},
+            _from,
+            state
+          ) do
+        case apply(__MODULE__, id, [ctx, seg, state]) do
+          {effect, new_state} when effect in [:none, :gag] ->
+            {:reply, {effect, new_state}, new_state}
+
+          {{:replace, _} = effect, new_state} ->
+            {:reply, {effect, new_state}, new_state}
+
+          other ->
+            Logger.warning(
+              "#{__MODULE__}: conditional handler #{inspect(id)} returned " <>
+                "#{inspect(other)} — falling back to :none (D-22)"
+            )
+
+            {:reply, {:none, state}, state}
+        end
       end
     end
   end
@@ -1162,6 +1412,14 @@ defmodule Eclipse.Plugin do
               "got source #{inspect(source)} with pattern #{inspect(pattern)}"
     end
 
+    # Phase 6.1 Plan 02 (Task 3) — spec-opt key whitelist gate. Pre-existing
+    # bug fix folded into 6.1: prior to this site, ANY keyword key was
+    # silently accepted, so typos like `timout:` would compile cleanly and
+    # disappear. Reject unknown keys with a friendly CompileError that lists
+    # the allowed set. Phase 6.2 will extend this whitelist mechanically
+    # (no pre-reservation per project no-back-compat rule).
+    validate_spec_opt_keys!(opts, env)
+
     # Direction comes from positional flag (NOT spec opts).
     direction = Keyword.get(flags, :direction, :server)
 
@@ -1197,8 +1455,36 @@ defmodule Eclipse.Plugin do
       # name. nil here means "auto-derive in the post-build pass". The actual
       # value (atom) is filled in by `assign_step_names!/1` before the chain
       # is registered.
-      step_name: Keyword.get(opts, :as, nil)
+      step_name: Keyword.get(opts, :as, nil),
+      # Phase 6.1 Plan 02 (Task 3) — surface chain-root timer keys to the
+      # top level of the step map for validate_chain!/2's consumption. The
+      # `:repeating`/`:multimatch`/`:context` keys are step-level modifiers;
+      # `:id`/`:as`/`:reset_on_prompt`/`:timeout`/`:idle_timeout` are
+      # chain-root metadata when used on the FIRST step. validate_chain!/2
+      # (Task 4b) sources `raw_timeout` / `raw_idle_timeout` from these
+      # fields on `first_step` ONLY — non-first-step occurrences of these
+      # keys are accepted by the whitelist (above) but never propagate to
+      # the chain-root level (review amendment 5; pattern_macro_test.exs
+      # Test 9 verifies this contract behaviorally). `:infinity` is
+      # preserved verbatim here; normalization to `nil` happens in
+      # validate_chain!/2.
+      timeout: Keyword.get(opts, :timeout),
+      idle_timeout: Keyword.get(opts, :idle_timeout)
     }
+  end
+
+  # Phase 6.1 Plan 02 (Task 3) — reject keys not in @allowed_spec_opt_keys.
+  defp validate_spec_opt_keys!(opts, env) do
+    Enum.each(Keyword.keys(opts), fn key ->
+      unless key in @allowed_spec_opt_keys do
+        raise CompileError,
+          file: env.file,
+          line: env.line,
+          description:
+            "#{@unknown_spec_opt_phrase} `:#{key}` on `oc_match` — " <>
+              "allowed keys: #{inspect(@allowed_spec_opt_keys)}"
+      end
+    end)
   end
 
   # Translate the per-step flags (from the macro positional surface) into the
@@ -1279,6 +1565,87 @@ defmodule Eclipse.Plugin do
   end
 
   # ---------------------------------------------------------------------------
+  # Phase 6.1 Plan 02 (Task 4a) — cancel_on grouping + per-chain attachment.
+  # ---------------------------------------------------------------------------
+  # cancel_on entries accumulate as `{spec_value, flags_kwlist, line}` triples
+  # in `:eclipse_cancel_on`. group_cancel_on_by_def!/2 walks the def-line
+  # markers (the same `{def_name, def_arity, def_line}` triples used by
+  # build_chain_groups!/3) and returns a `%{def_name => [cancel_entry, ...]}`
+  # map where each cancel_entry has the shape `%{source, pattern, modifiers}`.
+  #
+  # attach_cancel_on_to_chains/2 augments each chain_group map with a
+  # `:cancel_on` field carrying the list for its `def_name`. (Multiple
+  # oc_match chains under the same def share the same cancel_on list — the
+  # multi-chain-per-def case is rare and the cancel-pattern semantics
+  # naturally apply per-chain at runtime.)
+  @doc false
+  defp group_cancel_on_by_def!(raw_groups, raw_cancel_on) do
+    sorted_cancels = Enum.sort_by(raw_cancel_on, fn {_spec, _flags, line} -> line end)
+
+    {by_def, _remaining, _prev_line} =
+      Enum.reduce(
+        raw_groups,
+        {%{}, sorted_cancels, 0},
+        fn {def_name, _def_arity, def_line}, {acc, remaining, prev_line} ->
+          {for_def, rest} =
+            Enum.split_while(remaining, fn {_spec, _flags, line} ->
+              line >= prev_line and line < def_line
+            end)
+
+          entries = Enum.map(for_def, fn {spec, _flags, _line} -> cancel_on_entry!(spec) end)
+          {Map.put(acc, def_name, entries), rest, def_line}
+        end
+      )
+
+    by_def
+  end
+
+  # cancel_on takes a 2-tuple `{source, pattern}` (the macro arity-1 form is
+  # the only path that emits an accumulator entry; arity-2/arity-3 forms raise
+  # CompileError at write time, so 3-tuple SPECs never reach this helper).
+  defp cancel_on_entry!({source, pattern})
+       when source in [:line, :prompt, :gmcp] and
+              (is_struct(pattern, Regex) or is_binary(pattern)) do
+    %{source: source, pattern: pattern, modifiers: %{}}
+  end
+
+  defp cancel_on_entry!(other) do
+    raise CompileError,
+      description:
+        "cancel_on expects {source, pattern} where source is :line | :prompt | :gmcp; " <>
+          "got #{inspect(other)}"
+  end
+
+  defp attach_cancel_on_to_chains(chain_groups, cancel_on_by_def) do
+    Enum.map(chain_groups, fn chain ->
+      entries = Map.get(cancel_on_by_def, chain.def_name, [])
+      Map.put(chain, :cancel_on, entries)
+    end)
+  end
+
+  # Phase 6.1 — fixed-point (?&name) substitution for cancel_on patterns,
+  # mirroring substitute_patterns!/3's behavior on in-chain steps.
+  defp substitute_cancel_on_patterns!(chain, registry, env) do
+    new_cancel_on =
+      Enum.map(chain.cancel_on || [], fn entry ->
+        case entry.pattern do
+          %Regex{} = re ->
+            new_source = substitute_one!(Regex.source(re), registry, env, 0)
+            %{entry | pattern: Regex.compile!(new_source)}
+
+          source when is_binary(source) and entry.source in [:line, :prompt] ->
+            new_source = substitute_one!(source, registry, env, 0)
+            %{entry | pattern: Regex.compile!(new_source)}
+
+          _ ->
+            entry
+        end
+      end)
+
+    %{chain | cancel_on: new_cancel_on}
+  end
+
+  # ---------------------------------------------------------------------------
   # assign_step_names!/1 — Task 2 amendment.
   #
   # Walks the chain's steps and fills in `:step_name` where the author didn't
@@ -1346,6 +1713,23 @@ defmodule Eclipse.Plugin do
             "#{inspect(chain.def_name)}"
     end
 
+    # Phase 6.1 SPEC Req. 2 / SPEC-AC line 324 — cancel_on requires length-N.
+    # A cancel_on declaration on a length-1 chain is unambiguous user error:
+    # there is no cursor to cancel (length-1 completes inline on the root
+    # match per D-03 fast path). The corrective action is in the message.
+    chain_cancel_on = Map.get(chain, :cancel_on, [])
+
+    if chain_cancel_on != [] and chain.step_count == 1 do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "#{@cancel_on_length_n_required_phrase}: chain #{inspect(chain.def_name)} " <>
+            "has a cancel_on decorator but only one step. Add an `oc_then` step to " <>
+            "materialize a cursor, or declare a separate length-1 chain on the cancel " <>
+            "line if only side-effects are needed."
+    end
+
     # Effect on terminator only — Req. 4
     effects_per_step = Enum.map(chain.steps, & &1.effect_declared)
 
@@ -1378,6 +1762,97 @@ defmodule Eclipse.Plugin do
         :error -> first_step.source in [:line, :prompt]
       end
 
+    # Phase 6.1 Plan 02 (Task 4b) — chain-root timer metadata. Sourced ONLY
+    # from `first_step` (review amendment 5 / OpenCode Concern 5). Any
+    # `timeout:` / `idle_timeout:` declared on a non-first step is accepted
+    # by `validate_spec_opt_keys!/2`'s whitelist but never read here —
+    # pattern_macro_test.exs's "non-first-step timer key silently ignored at
+    # chain-root level" test verifies this contract behaviorally.
+    raw_timeout = first_step.timeout
+    raw_idle_timeout = first_step.idle_timeout
+
+    # Site B (SPEC Req. 6/7 acceptance lines 336) — type validation.
+    Enum.each([{:timeout, raw_timeout}, {:idle_timeout, raw_idle_timeout}], fn
+      {_key, nil} ->
+        :ok
+
+      {_key, :infinity} ->
+        :ok
+
+      {_key, value} when is_integer(value) and value > 0 ->
+        :ok
+
+      {key, value} ->
+        raise CompileError,
+          file: env.file,
+          line: env.line,
+          description:
+            "`#{key}:` value #{inspect(value)} #{@timer_value_invalid_phrase}; " <>
+              "got #{inspect(value)} in chain #{inspect(chain.def_name)}"
+    end)
+
+    # Site C (SPEC Req. 6/7 acceptance lines 337-339) — length-N rejection.
+    # Reject BEFORE :infinity normalization because length-1 + `timeout:
+    # :infinity` is still nonsensical (no cursor to time out).
+    cond do
+      raw_timeout != nil and chain.step_count == 1 ->
+        raise CompileError,
+          file: env.file,
+          line: env.line,
+          description: "#{@timeout_length_n_required_phrase} (#{inspect(chain.def_name)})"
+
+      raw_idle_timeout != nil and chain.step_count == 1 ->
+        raise CompileError,
+          file: env.file,
+          line: env.line,
+          description: "#{@idle_timeout_length_n_required_phrase} (#{inspect(chain.def_name)})"
+
+      true ->
+        :ok
+    end
+
+    # Site D (D-01 normalization) — resolve final timeout / idle_timeout
+    # values. `:infinity` → `nil` (disabled). For `idle_timeout`, an
+    # ABSENT value (nil) on a chain with `reset_on_prompt: false` resolves
+    # to the implicit 10_000ms default (D-01); on a chain with
+    # `reset_on_prompt: true` (or :gmcp default-false has been overridden),
+    # nil stays nil.
+    resolved_timeout =
+      case raw_timeout do
+        nil -> nil
+        :infinity -> nil
+        n when is_integer(n) and n > 0 -> n
+      end
+
+    resolved_idle_timeout =
+      case raw_idle_timeout do
+        nil ->
+          if reset_on_prompt == false, do: 10_000, else: nil
+
+        :infinity ->
+          nil
+
+        n when is_integer(n) and n > 0 ->
+          n
+      end
+
+    # Site E (D-01 new class) — opting out of prompt-flush requires at
+    # least one armed timer. If reset_on_prompt: false AND both resolved
+    # timers are nil (omitted or :infinity), the cursor would have no way
+    # to flush; the chain would leak frames indefinitely. Reject at
+    # compile time.
+    if chain.step_count > 1 and reset_on_prompt == false and
+         resolved_timeout == nil and resolved_idle_timeout == nil do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "#{@both_timers_disabled_phrase} — chain #{inspect(chain.def_name)} has " <>
+            "`reset_on_prompt: false` and both `timeout:` and `idle_timeout:` " <>
+            "resolved to disabled (omitted or :infinity). Set one to a positive " <>
+            "integer ms value, or remove `reset_on_prompt: false`."
+    end
+
     effect = List.last(effects_per_step) || :none
 
     # `:gag` and `{:replace, _}` are length-1 only. On multi-step chains the
@@ -1397,11 +1872,17 @@ defmodule Eclipse.Plugin do
             ":none or :conditional. (#{inspect(chain.def_name)})"
     end
 
+    # Site F — attach resolved timer values back to the chain map. The
+    # build_register_calls/1 quote block reads chain.timeout / chain.idle_timeout
+    # via unquote/1 directly (positive integer literals or nil — both safe
+    # to unquote without Macro.escape).
     Map.merge(chain, %{
       direction: direction,
       reset_on_prompt: reset_on_prompt,
       effect: effect,
-      handler_fn: chain.def_name
+      handler_fn: chain.def_name,
+      timeout: resolved_timeout,
+      idle_timeout: resolved_idle_timeout
     })
   end
 
@@ -1568,6 +2049,12 @@ defmodule Eclipse.Plugin do
             quote do: unquote(Macro.escape(other))
         end
 
+      # Phase 6.1 Plan 02 (Task 4a) — cancel_on field carries a list of maps
+      # whose `:pattern` is `Regex.t()` (post-substitution). Macro.escape is
+      # required because list-of-maps containing Regex.t() values is NOT
+      # literal AST.
+      cancel_on_quoted = Macro.escape(Map.get(chain, :cancel_on, []))
+
       quote do
         if Process.whereis(Eclipse.Middleware.TriggerDispatcher) do
           Eclipse.Triggers.register_chain(%Eclipse.Chain{
@@ -1579,6 +2066,13 @@ defmodule Eclipse.Plugin do
             effect: unquote(effect_quoted),
             reset_on_prompt: unquote(chain.reset_on_prompt),
             handler_fn: unquote(chain.handler_fn),
+            # Phase 6.1 Plan 02 (Task 4a) — cancel_on field on the chain skeleton.
+            cancel_on: unquote(cancel_on_quoted),
+            # Phase 6.1 Plan 02 (Task 4b) — resolved timer fields. Both are
+            # `nil | pos_integer()` after validate_chain!/2's normalization,
+            # so they are safe to unquote/1 directly without Macro.escape.
+            timeout: unquote(chain.timeout),
+            idle_timeout: unquote(chain.idle_timeout),
             notify: self()
           })
         end

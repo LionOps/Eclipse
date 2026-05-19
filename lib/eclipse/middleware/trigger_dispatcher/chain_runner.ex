@@ -86,13 +86,67 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
             # write of a MapSet payload, so no cross-process race window.
             key = {conn_pid, marker.owner, marker.chain_id}
 
-            if :ets.insert_new(cursor_table, {key, 2, ctx}) do
+            # Phase 6.1 SPEC Req. 6/7/11 — arm absolute + idle timers BEFORE
+            # the cursor insert so the slot tuples are written atomically with
+            # the rest of the row. Slot 4 holds the deadline tuple, slot 5 the
+            # idle tuple; each is `{corr_ref, sa_ref} | nil` where
+            #
+            #   * `corr_ref` is a `make_ref/0` correlation token embedded in
+            #     the timer-fire message body — used by the dispatcher's
+            #     `:cursor_timeout` handler to detect stale-after-re-arm /
+            #     stale-after-delete messages (Req. 11 race contract). The
+            #     correlation token MUST be generated BEFORE `send_after/3`
+            #     because the message body has to be composed before the
+            #     scheduler accepts it; `Process.send_after/3`'s returned ref
+            #     is therefore unsuitable as the correlation token (see
+            #     rejected Option A in Plan 05 SUMMARY notes).
+            #
+            #   * `sa_ref` is `Process.send_after/3`'s returned ref — used
+            #     SOLELY for `Process.cancel_timer/1` on delete paths
+            #     (`delete_cursor/2`, `match_delete_with_timer_cancel/2`,
+            #     and `update_cursor/7`'s re-arm branch).
+            #
+            # Plan 03 writes `nil` to both slots; Plan 05 makes the slots
+            # observably tuple-shaped via `arm_*_if_set/2`.
+            deadline_slot = arm_deadline_if_set(chain && chain.timeout, key)
+            idle_slot = arm_idle_if_set(chain && chain.idle_timeout, key)
+
+            # Gap Closure 2026-05-11 (BL-02 fix per Decision G-01) — slot 6 caches
+            # `chain.notify` at cursor-insert time so the dispatcher's :cursor_timeout
+            # handler can emit {:chain_cancelled, chain_id, reason} without
+            # re-reading the chain skeleton. Closes the BL-02 race window where a
+            # concurrent owner-:DOWN sweep could drop the skeleton between the
+            # timer fire and the notification. `chain.notify` may be nil for
+            # imperatively-registered chains; the dispatcher's is_pid guard at the
+            # emission site preserves the existing notify-nil no-op semantics.
+            if :ets.insert_new(
+                 cursor_table,
+                 {key, 2, ctx, deadline_slot, idle_slot, chain.notify}
+               ) do
               :ets.insert(cursor_index_table, {key})
 
               GenServer.cast(
                 Eclipse.Middleware.TriggerDispatcher,
                 {:cursor_started, marker, conn_pid, ctx}
               )
+            else
+              # Rare losers-of-the-race-on-insert_new: cancel the timers we
+              # speculatively armed so they don't fire against a phantom
+              # key. Best-effort per `Process.cancel_timer/1` semantics; if
+              # cancellation loses (message already in mailbox), the
+              # dispatcher's `:cursor_timeout` handler drops on the `[]`
+              # arm of the slot lookup.
+              _ =
+                case deadline_slot do
+                  {_corr, sa_ref} when is_reference(sa_ref) -> Process.cancel_timer(sa_ref)
+                  nil -> :ok
+                end
+
+              _ =
+                case idle_slot do
+                  {_corr, sa_ref} when is_reference(sa_ref) -> Process.cancel_timer(sa_ref)
+                  nil -> :ok
+                end
             end
 
             acc
@@ -116,7 +170,25 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
   # accumulate-into-acc invariant on lines 145-158). `acc_seg` is the
   # effect-accumulated segment — passed to complete_chain so a terminator-step
   # `{:replace, fn}` composes with prior mutations instead of clobbering them.
-  def advance_cursor(cursor_key, step_index, ctx, chain, seg, acc_seg, conn_pid, cursor_table) do
+  # Phase 6.1 D-04 — arity-10 signature. The trailing args `old_idle_slot`
+  # and `idle_timeout_ms` thread the idle-re-arm inputs down through
+  # advance_normal / handle_step_advance into update_cursor/7. Both values
+  # are load-bearing: `old_idle_slot` is the `{correlation_ref,
+  # send_after_ref} | nil` to cancel on real step advance, and
+  # `idle_timeout_ms` is the per-chain re-arm window read from the
+  # skeleton.
+  def advance_cursor(
+        cursor_key,
+        step_index,
+        ctx,
+        chain,
+        seg,
+        acc_seg,
+        conn_pid,
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
+      ) do
     step = Enum.at(chain.steps, step_index - 1)
 
     if Map.get(step, :kind) == :then_maybe do
@@ -132,7 +204,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         seg,
         acc_seg,
         conn_pid,
-        cursor_table
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
       )
     else
       advance_normal(
@@ -144,7 +218,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         seg,
         acc_seg,
         conn_pid,
-        cursor_table
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
       )
     end
   end
@@ -158,7 +234,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         seg,
         acc_seg,
         conn_pid,
-        cursor_table
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
       ) do
     case match_chain_step(step.source, step.pattern, seg) do
       {:match, captures, raw, stripped} ->
@@ -173,7 +251,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
           chain,
           acc_seg,
           conn_pid,
-          cursor_table
+          cursor_table,
+          old_idle_slot,
+          idle_timeout_ms
         )
 
       :nomatch ->
@@ -191,7 +271,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
             seg,
             acc_seg,
             conn_pid,
-            cursor_table
+            cursor_table,
+            old_idle_slot,
+            idle_timeout_ms
           )
         else
           acc_seg
@@ -207,9 +289,11 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         seg,
         acc_seg,
         conn_pid,
-        cursor_table
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
       ) do
-    # Note: advance_cursor/7 only computes `next_step` for the :then_maybe
+    # Note: advance_cursor/10 only computes `next_step` for the :then_maybe
     # branch — the :normal branch (which routes here on a repeating-step
     # non-match) doesn't need next_step until handoff actually happens, so we
     # compute it locally rather than thread an unused binding through every
@@ -236,7 +320,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
             chain,
             acc_seg,
             conn_pid,
-            cursor_table
+            cursor_table,
+            old_idle_slot,
+            idle_timeout_ms
           )
 
         :nomatch ->
@@ -257,7 +343,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         seg,
         acc_seg,
         conn_pid,
-        cursor_table
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
       ) do
     case match_chain_step(step.source, step.pattern, seg) do
       {:match, captures, raw, stripped} ->
@@ -273,7 +361,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
           chain,
           acc_seg,
           conn_pid,
-          cursor_table
+          cursor_table,
+          old_idle_slot,
+          idle_timeout_ms
         )
 
       :nomatch when not is_nil(next_step) ->
@@ -290,7 +380,20 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
               # with bucket-walk mutations rather than discarding them.
               complete_chain(cursor_key, chain, new_ctx, acc_seg, conn_pid, cursor_table)
             else
-              update_cursor(cursor_key, new_step_index, new_ctx, cursor_table)
+              # Phase 6.1 D-04 — step_index transition is step_index →
+              # new_step_index; old_idle_slot / idle_timeout_ms thread the
+              # idle re-arm into update_cursor (cancels the previous slot
+              # and arms a fresh timer when idle_timeout_ms is non-nil).
+              update_cursor(
+                cursor_key,
+                new_step_index,
+                new_ctx,
+                step_index,
+                old_idle_slot,
+                idle_timeout_ms,
+                cursor_table
+              )
+
               acc_seg
             end
 
@@ -313,12 +416,25 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         chain,
         acc_seg,
         conn_pid,
-        cursor_table
+        cursor_table,
+        old_idle_slot,
+        idle_timeout_ms
       ) do
     cond do
       Map.get(step.modifiers, :repeating) == true ->
         # Repeating — keep cursor at the same step, frame already appended.
-        update_cursor(cursor_key, step_index, new_ctx, cursor_table)
+        # Phase 6.1 D-04 — step index unchanged on a repeating-step match;
+        # idle args flow through inert in Plan 03.
+        update_cursor(
+          cursor_key,
+          step_index,
+          new_ctx,
+          step_index,
+          old_idle_slot,
+          idle_timeout_ms,
+          cursor_table
+        )
+
         acc_seg
 
       step_index == chain.step_count ->
@@ -328,7 +444,18 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
 
       true ->
         # Normal advance to next step.
-        update_cursor(cursor_key, step_index + 1, new_ctx, cursor_table)
+        # Phase 6.1 D-04 — old_step_index is the index of the step we just
+        # matched; new step_index is step_index + 1. Idle args flow through.
+        update_cursor(
+          cursor_key,
+          step_index + 1,
+          new_ctx,
+          step_index,
+          old_idle_slot,
+          idle_timeout_ms,
+          cursor_table
+        )
+
         acc_seg
     end
   end
@@ -339,8 +466,10 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
       # Thread step_name from the runtime step map onto the
       # Frame. MatchContext.add_frame/3 reads this to choose the merged-key
       # under which to write the frame's named-map captures. Cursor ETS row
-      # layout `{key, step_index, ctx}` is unchanged — step_name lives on
-      # the frames inside `ctx`, not on the cursor row itself.
+      # layout `{key, step_index, ctx, deadline_slot, idle_slot}` (Phase 6.1
+      # SPEC Req. 8 / D-03 — slots 4/5 hold {correlation_ref, send_after_ref}
+      # | nil after Plan 05; nil in Plan 03) — step_name lives on the frames
+      # inside `ctx`, not on the cursor row itself.
       step: Map.get(step, :step_name),
       captures: captures,
       raw_text: raw,
@@ -368,12 +497,155 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
     end
   end
 
-  def update_cursor(cursor_key, new_step_index, new_ctx, cursor_table) do
-    case :ets.update_element(cursor_table, cursor_key, [{2, new_step_index}, {3, new_ctx}]) do
-      true -> :ok
-      # Cursor concurrently deleted (e.g., by :DOWN) — drop quietly per Pitfall 8.
-      false -> :ok
+  # Phase 6.1 D-04 — Plan 05 active idle re-arm.
+  #
+  # Slot 5 holds `{corr_ref, sa_ref} | nil`. Re-arm is gated on
+  # `new_step_index > old_step_index` (a REAL advance — repeating-step holds
+  # and `:nomatch`-via-handoff paths that re-enter at the same step MUST NOT
+  # re-arm idle per SPEC Req. 7 / Pitfall 2). When the cursor genuinely
+  # advances and `idle_timeout_ms` is non-nil, cancel the old `sa_ref` (best-
+  # effort per `Process.cancel_timer/1`) and arm a fresh idle timer (which
+  # generates a NEW `corr_ref` via `make_ref/0`, dropping the old correlation
+  # token — any in-flight stale timer message for the old `corr_ref` will
+  # later observe a slot-corr mismatch in the dispatcher's `:cursor_timeout`
+  # handler and drop silently per Req. 11).
+  def update_cursor(
+        cursor_key,
+        new_step_index,
+        new_ctx,
+        old_step_index,
+        old_idle_slot,
+        idle_timeout_ms,
+        cursor_table
+      ) do
+    new_idle_slot =
+      if new_step_index > old_step_index and idle_timeout_ms != nil and
+           idle_timeout_ms != :infinity do
+        # Real advance — cancel the OLD `sa_ref` (best-effort; if cancel
+        # loses the race, the in-flight message is dropped later by the
+        # dispatcher's Req. 11 slot-corr check) and arm a fresh idle
+        # timer. The old `corr_ref` is implicitly discarded; the fresh
+        # arm generates a new one.
+        case old_idle_slot do
+          {_old_corr_ref, sa_ref} when is_reference(sa_ref) ->
+            Process.cancel_timer(sa_ref)
+
+          nil ->
+            :ok
+        end
+
+        arm_idle_if_set(idle_timeout_ms, cursor_key)
+      else
+        # Repeating-step hold OR no idle armed — preserve slot as-is.
+        old_idle_slot
+      end
+
+    # Phase 6.1 review amendment cosmetic / OpenCode LOW — the three-element
+    # update list is applied atomically per `:ets.update_element/3` docs.
+    # All three slot writes (step_index, ctx, idle_slot) commit as a single
+    # ETS operation; no observer can see slot 2 updated without also seeing
+    # slot 5 updated. This guarantee is LOAD-BEARING for the Req. 11 race
+    # contract: the timer handler's slot-corr check reads slot 5 in a single
+    # `:ets.lookup/2`, so a torn write (advance committed but new `corr_ref`
+    # not yet visible) is impossible. DO NOT split into two
+    # `:ets.update_element/3` calls (atomicity guarantee per :ets docs).
+    case :ets.update_element(cursor_table, cursor_key, [
+           {2, new_step_index},
+           {3, new_ctx},
+           {5, new_idle_slot}
+         ]) do
+      true ->
+        :ok
+
+      # Cursor concurrently deleted (e.g., by :DOWN) — drop quietly per
+      # Pitfall 8. The fresh idle timer we just armed above (if any) will
+      # fire against a now-deleted row; its message hits the dispatcher's
+      # `:cursor_timeout` handler, which drops on the `[]` lookup arm.
+      false ->
+        :ok
     end
+  end
+
+  # Phase 6.1 SPEC Req. 6 — absolute (deadline) timer arm helper. Returns
+  # `nil` for `nil` / `:infinity` (no timer armed); for a positive integer
+  # ms value, generates a `corr_ref` via `make_ref/0`, schedules an
+  # `{:cursor_timeout, key, corr_ref, :absolute_timeout}` message to the
+  # dispatcher in `ms` ms, and returns the `{corr_ref, sa_ref}` slot tuple.
+  #
+  # The `:infinity` clause is defense-in-depth — Plan 02's compile-time
+  # normalization writes `nil` to the skeleton for both absent and
+  # `:infinity` declarations, so this helper should never see `:infinity` in
+  # practice. The clause is retained so a future codepath that bypasses the
+  # normalizer cannot smuggle an `:infinity` into `Process.send_after/3`.
+  defp arm_deadline_if_set(nil, _key), do: nil
+  defp arm_deadline_if_set(:infinity, _key), do: nil
+
+  defp arm_deadline_if_set(ms, key) when is_integer(ms) and ms > 0 do
+    arm_timer(key, ms, :absolute_timeout)
+  end
+
+  # Phase 6.1 SPEC Req. 7 — idle (re-armable) timer arm helper. Same shape
+  # as `arm_deadline_if_set/2` with `:idle_timeout` as the message reason.
+  defp arm_idle_if_set(nil, _key), do: nil
+  defp arm_idle_if_set(:infinity, _key), do: nil
+
+  defp arm_idle_if_set(ms, key) when is_integer(ms) and ms > 0 do
+    arm_timer(key, ms, :idle_timeout)
+  end
+
+  # Shared arm implementation. Generates the `corr_ref` correlation token
+  # FIRST (via `make_ref/0`) so it can be embedded in the message body, then
+  # calls `Process.send_after/3` to obtain the cancellation handle
+  # (`sa_ref`). Both refs go into the returned 2-tuple — the `corr_ref` half
+  # is compared against the message's embedded ref in the dispatcher's
+  # `:cursor_timeout` handler (Req. 11 race contract); the `sa_ref` half is
+  # used by `Process.cancel_timer/1` in delete paths.
+  #
+  # Naming convention locked (review amendment cosmetic / Gemini LOW +
+  # OpenCode LOW): `corr_ref` and `sa_ref` so trace/log/source output
+  # disambiguates the two refs at a glance.
+  #
+  # Phase 6.1 Gap Closure 2026-05-11 — IN-04 ghost-timer-on-restart documentation
+  # (Decision G-04). `Process.send_after/3` is called
+  # with the registered name `Eclipse.Middleware.TriggerDispatcher`
+  # (atom destination), not a pid. Per Erlang docs: timer messages
+  # to a registered name are silently dropped at delivery time if
+  # the name is not registered. This is the DESIRED behavior for
+  # ghost timers on dispatcher restart:
+  #
+  #   1. The old dispatcher arms a timer; cursor row carries the
+  #      `{corr_ref, sa_ref}` pair in slot 4/5.
+  #
+  #   2. The dispatcher GenServer restarts (supervisor crash recovery
+  #      or hot upgrade). Per HI-02 / chain_runner.ex module-level
+  #      notes, chain skeletons + cursors are in ETS and survive
+  #      the restart; the dispatcher's pid is fresh.
+  #
+  #   3. The old timer fires after restart. Its message is delivered
+  #      to whatever process is currently registered under
+  #      `Eclipse.Middleware.TriggerDispatcher` (the new dispatcher,
+  #      assuming the supervisor brought it back). The new
+  #      dispatcher's `handle_info({:cursor_timeout, key, corr_ref,
+  #      reason}, state)` runs, but the cursor's slot-corr_ref does
+  #      not match the message's corr_ref (different make_ref/0
+  #      values across instances; OR the cursor was cleared on
+  #      restart) — the message is dropped on the slot-corr mismatch
+  #      arm.
+  #
+  # Future contributors: do NOT switch the destination to a pid to
+  # "fix" the timer cancellation. The atom-destination + slot-corr
+  # check is the deliberate design for restart resilience.
+  defp arm_timer(key, ms, reason) do
+    corr_ref = make_ref()
+
+    sa_ref =
+      Process.send_after(
+        Eclipse.Middleware.TriggerDispatcher,
+        {:cursor_timeout, key, corr_ref, reason},
+        ms
+      )
+
+    {corr_ref, sa_ref}
   end
 
   # WR-05: `acc_seg` here is the bucket-walk-accumulated segment (mutations
@@ -388,22 +660,173 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
     out_seg
   end
 
+  @doc """
+  Cancel any armed timers on slots 4/5 (via `Process.cancel_timer/1`) and
+  delete the cursor row. SINGLE-PATH delete contract for SPEC Req. 8 — every
+  delete site (natural completion, cancel_on, timer firing, conn `:DOWN`,
+  owner `:DOWN`, unregister sweep, AND `reset_cursors_on_prompt/5` prompt-
+  flush sweep) MUST funnel through here so timer-ref cancellation is
+  centralized and the `:deleted | :already_deleted` discriminator is
+  observable.
+
+  Returns:
+
+    * `:deleted` — the row existed at entry and was deleted by this call.
+    * `:already_deleted` — `:ets.lookup/2` returned `[]` at entry (e.g.,
+      a concurrent `:DOWN` sweep or `cancel_on` cursor walk already removed
+      it). Callers can use this discriminator to skip side effects (such
+      as `notify_chain_cancelled/2`) that would otherwise duplicate.
+
+  The return discriminator is load-bearing for Plan 05's
+  `handle_info({:cursor_timeout, ...}, state)` clause, which must NOT emit
+  `{:chain_cancelled, ...}` on the `:already_deleted` branch — the conn-
+  process `cancel_on` path or natural completion has already notified, and
+  the SPEC Req. 9 contract requires a single notification per cursor
+  lifecycle event.
+
+  TUPLE-AWARE FROM DAY ONE — slots 4/5 hold `{correlation_ref,
+  send_after_ref} | nil`. Plan 03 slots are always `nil`, so the cancel
+  pre-pass is inert here; Plan 05 makes it load-bearing without re-editing
+  this helper. The `is_reference(sa_ref)` guard is defensive (catches
+  malformed slot writes); in practice the slot is always either `nil` or
+  `{ref, ref}`.
+
+  Gap Closure 2026-05-11 — slot 6 holds `chain.notify | nil` captured at
+  insert; not consumed by this helper (the BL-02 race fix is enforced by
+  the dispatcher's :cursor_timeout handler reading slot 6 directly).
+  """
   def delete_cursor({_conn_pid, _owner, _chain_id} = key, cursor_table) do
-    :ets.delete(cursor_table, key)
-    GenServer.cast(Eclipse.Middleware.TriggerDispatcher, {:cursor_deleted, key})
+    case :ets.lookup(cursor_table, key) do
+      [{^key, _step_idx, _ctx, deadline_slot, idle_slot, _notify_pid}] ->
+        _ =
+          case deadline_slot do
+            {_corr, sa_ref} when is_reference(sa_ref) -> Process.cancel_timer(sa_ref)
+            nil -> :ok
+          end
+
+        _ =
+          case idle_slot do
+            {_corr, sa_ref} when is_reference(sa_ref) -> Process.cancel_timer(sa_ref)
+            nil -> :ok
+          end
+
+        :ets.delete(cursor_table, key)
+        GenServer.cast(Eclipse.Middleware.TriggerDispatcher, {:cursor_deleted, key})
+        :deleted
+
+      [] ->
+        # Row already deleted (e.g., concurrent :DOWN, cancel_on, or
+        # natural completion). Return :already_deleted so race-aware
+        # callers can skip duplicate notifications (review amendment 1 /
+        # OpenCode MEDIUM — enforces SPEC Req. 9 single-notification
+        # contract in Plan 05's :cursor_timeout handler).
+        :already_deleted
+    end
   end
 
-  # LO-04 — defensive fallback. Pre-fix the only clause was the 3-tuple
-  # match above; a malformed key (registration mismatch, future
-  # refactor that drifts the key shape) would crash the conn process
-  # with FunctionClauseError. Log + skip preserves the connection.
+  # LO-04 — defensive fallback. Pre-fix the only clause was the
+  # 3-tuple match above; a malformed key (registration mismatch,
+  # future refactor that drifts the key shape) would crash the conn
+  # process with FunctionClauseError. Log + skip preserves the
+  # connection.
+  #
+  # Phase 6.1 Gap Closure 2026-05-11 — WR-05 (Decision G-04). Returns
+  # `:already_deleted` (was `:ok` pre-fix) so all callers can
+  # uniformly pattern-match the :deleted | :already_deleted
+  # discriminator without a CaseClauseError if a future call site
+  # leaks a malformed key through this fallback. The semantic
+  # ("no action taken; row is not deleted by this call") aligns
+  # cleanly with the existing `:already_deleted` arm of the
+  # well-formed clause above. The misleading "backward-compat"
+  # phrasing from the prior comment is removed: there is no caller
+  # depending on the `:ok` return per REVIEW WR-05 — the change is
+  # a strict improvement.
   def delete_cursor(other, _cursor_table) do
     Logger.warning(
       "Eclipse.Middleware.TriggerDispatcher.ChainRunner: malformed cursor key " <>
         "#{inspect(other)} — skipping delete (LO-04)"
     )
 
-    :ok
+    :already_deleted
+  end
+
+  @doc """
+  Bulk-delete cursor rows matching `match_spec` AFTER cancelling timer refs
+  on matched rows. The pre-pass uses `:ets.match/2` to extract slot 4 and 5
+  values (`deadline_slot`, `idle_slot`) for each matched row; for each non-nil
+  slot the `{correlation_ref, send_after_ref}` tuple is destructured and
+  `Process.cancel_timer/1` is called on the `send_after_ref`; then the
+  `:ets.match_delete/2` runs.
+
+  Phase 6.1 SPEC Req. 8 / D-03: this is the ONLY supported path for bulk
+  cursor deletes (unregister, owner `:DOWN`, conn `:DOWN` sweeps). Direct
+  `:ets.match_delete` on the cursor table leaks timer refs (the messages
+  still arrive at the dispatcher mailbox and burn cycles until dropped by
+  the Req. 11 race contract).
+
+  Slots 4/5 carry `{correlation_ref, send_after_ref} | nil` timer refs
+  (deadline + idle), so the cancel pre-pass is load-bearing: any armed
+  timer ref is cancelled via `Process.cancel_timer/1` before its row is
+  deleted, suppressing the stale-message volume on the dispatcher mailbox.
+
+  The internal `inject_ref_vars/1` helper REQUIRES a 6-tuple match spec
+  with literal `:_` atoms in slots 4/5/6 — passing any other shape raises
+  `ArgumentError` with a fix-hint naming the contract (Phase 6.1 Gap
+  Closure 2026-05-11 / WR-04). The error message points the caller at
+  SPEC §Req. 8 amendment for the row shape contract. Prior to Plan 06
+  this helper required a 5-tuple and raised `FunctionClauseError`; both
+  the arity and the error class changed in lockstep with the BL-02 fix.
+  """
+  def match_delete_with_timer_cancel(table, match_spec) do
+    match_spec_with_refs = inject_ref_vars(match_spec)
+
+    for [d_slot, i_slot, _notify_pid] <- :ets.match(table, match_spec_with_refs) do
+      _ =
+        case d_slot do
+          {_corr, sa_ref} when is_reference(sa_ref) -> Process.cancel_timer(sa_ref)
+          _ -> :ok
+        end
+
+      _ =
+        case i_slot do
+          {_corr, sa_ref} when is_reference(sa_ref) -> Process.cancel_timer(sa_ref)
+          _ -> :ok
+        end
+    end
+
+    :ets.match_delete(table, match_spec)
+  end
+
+  # Review amendment 6 / OpenCode LOW — pattern-match the literal `:_`
+  # atom on slots 4/5/6 so shape mismatches surface as a clear error at
+  # this call site rather than silently producing a misformed ETS match
+  # spec downstream. The three production call sites in
+  # `trigger_dispatcher.ex` (cursor sweeps in unregister, owner :DOWN,
+  # conn :DOWN) all pass the expected 6-tuple shape with `:_` literal
+  # atoms on slots 4/5/6.
+  #
+  # Phase 6.1 Gap Closure 2026-05-11 — WR-04 promoted the implicit
+  # FunctionClauseError to an explicit ArgumentError with a fix-hint
+  # message naming the 6-tuple contract (slots 4=deadline, 5=idle,
+  # 6=notify_pid per Plan 06 / SPEC Req. 8 amended). The fail-fast
+  # intent is preserved; the change is purely diagnostic — a developer
+  # hitting this error mid-stack-trace now sees exactly what to fix
+  # instead of an opaque FunctionClauseError on a private helper.
+  defp inject_ref_vars({key, step, ctx, :_, :_, :_}) do
+    {key, step, ctx, :"$1", :"$2", :"$3"}
+  end
+
+  # Phase 6.1 Gap Closure 2026-05-11 — WR-04 ArgumentError catch-all
+  # (Decision G-04). Pre-fix, a shape mismatch raised
+  # FunctionClauseError with no developer-actionable context. The
+  # explicit ArgumentError below names the contract so a developer
+  # hitting this error mid-stack-trace immediately sees what to fix.
+  defp inject_ref_vars(other) do
+    raise ArgumentError,
+          "ChainRunner.match_delete_with_timer_cancel/2 requires a 6-tuple match spec " <>
+            "with literal :_ atoms in slots 4 (deadline), 5 (idle), and 6 (notify_pid) " <>
+            "per Phase 6.1 Gap Closure Amendment 2026-05-11; got #{inspect(other)}. " <>
+            "See SPEC §Req. 8 amendment for the row shape contract."
   end
 
   # Returns {new_seg, notify?}. For :conditional chains the resolver runs
@@ -417,6 +840,33 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
 
   def apply_chain_effect_with_notify_flag(%Eclipse.Chain{effect: effect}, ctx, seg) do
     {apply_chain_effect(effect, ctx, seg), true}
+  end
+
+  # Phase 6.1 Gap Closure 2026-05-11 — BL-03 defensive catch-all
+  # (Decision G-03). Sibling `apply_chain_effect/3` (chain_runner.ex
+  # below) and `apply_effect/3` (trigger_dispatcher.ex apply_effect/3
+  # catch-all) both have a catch-all that returns the segment unchanged
+  # on a malformed input. Production data paths through
+  # `apply_chain_effect_with_notify_flag/3` are policed by
+  # `Validation.validate_chain_effect` at register time, so this clause
+  # is unreachable in milestone-1 code. It exists to guard against:
+  #
+  #   - Future refactors that bypass validate_chain_effect.
+  #   - Test helpers that construct a chain map instead of a struct.
+  #   - Programmatic registration bypass introduced by a later phase.
+  #
+  # Returns `{seg, false}` so the caller's `if notify?` branch in
+  # `complete_chain/6` suppresses the spurious `{:trigger_match, ...}`
+  # send for the misconfigured chain. Emits a Logger.warning so
+  # operators see the bypass.
+  def apply_chain_effect_with_notify_flag(other, _ctx, seg) do
+    Logger.warning(
+      "Eclipse.Middleware.TriggerDispatcher.ChainRunner: unexpected chain " <>
+        "shape #{inspect(other)} in apply_chain_effect_with_notify_flag — " <>
+        "segment unchanged, notify suppressed"
+    )
+
+    {seg, false}
   end
 
   def apply_chain_effect(:none, _ctx, seg), do: seg
@@ -528,6 +978,86 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
     :ok
   end
 
+  @doc """
+  Send a `{:chain_cancelled, chain.id, reason}` message to `chain.notify`
+  per SPEC Req. 9. No-op for chains with `notify: nil` (imperatively-
+  registered chains may omit notify per chain.ex:88-98 — Pitfall 6 nil
+  guard).
+
+  Reasons are restricted to the three SPEC-locked atoms: `:cancel_on`,
+  `:absolute_timeout`, `:idle_timeout`. Any other reason raises
+  `FunctionClauseError` via the guard clause — surfaces logic bugs in
+  callers fail-fast rather than silently emitting a malformed message.
+
+  Natural completion (`complete_chain/6`) does NOT call this helper — it
+  uses `notify_chain/4` with `{:trigger_match, ...}` instead (different
+  message shape; different lifecycle event — Req. 9 boundary).
+  """
+  def notify_chain_cancelled(%Eclipse.Chain{notify: nil}, _reason), do: :ok
+
+  def notify_chain_cancelled(%Eclipse.Chain{notify: pid, id: id}, reason)
+      when is_pid(pid) and reason in [:cancel_on, :absolute_timeout, :idle_timeout] do
+    send(pid, {:chain_cancelled, id, reason})
+    :ok
+  end
+
+  @doc """
+  Returns `true` if ANY entry in `chain.cancel_on` matches `seg` per SPEC
+  Req. 1 (OR composition of multiple cancel_on lines).
+
+  Reuses `match_chain_step/3` per RESEARCH Pitfall 3 — cancel patterns have
+  IDENTICAL matching semantics to step patterns (same `source` + `pattern`
+  shape). The captures / raw / stripped values returned by the matcher are
+  discarded — cancel patterns don't materialize frames.
+
+  Returns `false` immediately if `chain.cancel_on == []` (the common case —
+  most chains have no cancel_on patterns; this is the empty-list shortcut).
+
+  The third arg (`_ctx`) is the cursor's current `%Eclipse.MatchContext{}` —
+  accepted for forward-compatibility with future capture-aware cancel
+  semantics, but ignored today because the matcher's contract is
+  `(source, pattern, seg) -> :match | :nomatch` with no captures-so-far
+  input.
+  """
+  def cancel_match?(%Eclipse.Chain{cancel_on: []}, _seg, _ctx), do: false
+
+  def cancel_match?(%Eclipse.Chain{cancel_on: patterns}, seg, _ctx)
+      when is_list(patterns) do
+    Enum.any?(patterns, fn %{source: src, pattern: pat} ->
+      case match_chain_step(src, pat, seg) do
+        {:match, _captures, _raw, _stripped} -> true
+        _ -> false
+      end
+    end)
+  end
+
+  # Phase 6.1 Gap Closure 2026-05-11 — WR-02 ordering-invariant documentation
+  # (Decision G-04).
+  #
+  # The body calls `maybe_flush_chain_on_prompt/5` (which sends
+  # `{:trigger_match, ...}` to chain.notify via notify_chain/4) and
+  # THEN calls `delete_cursor/2` (which cancels armed timer refs and
+  # deletes the row). The notify-before-delete ordering is safe
+  # because:
+  #
+  #   1. The conn process's `:ets.delete` inside delete_cursor/2 is
+  #      synchronous — the row is gone BEFORE this function returns.
+  #
+  #   2. The dispatcher GenServer cannot dequeue any in-flight
+  #      `{:cursor_timeout, ...}` timer message until the conn process
+  #      finishes its current `process/2` call (the conn process is
+  #      the message sender, not the receiver — but the timer fires
+  #      land in the dispatcher's mailbox, and the dispatcher
+  #      serializes its handle_info processing). When the dispatcher
+  #      eventually dequeues a racing timer message for this cursor,
+  #      :ets.lookup/2 returns `[]` and the handler drops on the `[]`
+  #      arm — no duplicate :chain_cancelled.
+  #
+  # The alternate ordering (delete-first, notify-after) would also be
+  # safe, but the current order ships first because notify-before-
+  # delete makes the "chain done" signal arrive at the observer
+  # while the cursor is still observable in ETS — useful for
+  # diagnostic introspection in plugin handlers that snapshot state.
   def reset_cursors_on_prompt(
         conn_pid,
         prompt_seg,
@@ -547,8 +1077,19 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
       if chain && chain.reset_on_prompt do
         key = {conn_pid, owner, chain_id}
         maybe_flush_chain_on_prompt(key, chain, prompt_seg, conn_pid, cursor_table)
-        :ets.delete(cursor_table, key)
-        GenServer.cast(Eclipse.Middleware.TriggerDispatcher, {:cursor_deleted, key})
+
+        # Phase 6.1 review amendment 1 — prompt-flush sweep routes through
+        # unified delete_cursor/2 so armed timer refs (slots 4/5) are
+        # cancelled before :ets.delete (closes the Gemini-flagged timer-leak
+        # window on prompt-flush of reset_on_prompt: true chains that have
+        # armed timeout:/idle_timeout: values).
+        #
+        # The `_ =` discard on the return value is intentional:
+        # `reset_cursors_on_prompt/5` is best-effort sweep semantics;
+        # whether the row was :deleted or :already_deleted is not actionable
+        # here (no notification dependency on the discriminator at this site —
+        # that's Plan 05's :cursor_timeout handler's concern).
+        _ = delete_cursor(key, cursor_table)
       end
     end)
   end
@@ -564,8 +1105,19 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
     do: :ok
 
   def maybe_flush_chain_on_prompt(cursor_key, chain, prompt_seg, conn_pid, cursor_table) do
+    # Phase 6.1 SPEC Req. 8 / D-03 — 6-tuple cursor row (Gap Closure
+    # 2026-05-11); trailing `_deadline_slot, _idle_slot, _notify_pid` are
+    # unused here. Slots 4/5 are `{correlation_ref, send_after_ref} | nil`
+    # (Plan 05 timer refs). Slot 6 is the cursor-insert-time cache of
+    # `chain.notify` — unused here because prompt-flush emits
+    # `:trigger_match` via notify_chain/4, NOT `:chain_cancelled` (the
+    # slot-6 cache is consumed only by the dispatcher's :cursor_timeout
+    # handler for race-free :chain_cancelled emission).
     case :ets.lookup(cursor_table, cursor_key) do
-      [{_key, _step_index, %Eclipse.MatchContext{frames: [_ | _]} = ctx}] ->
+      [
+        {_key, _step_index, %Eclipse.MatchContext{frames: [_ | _]} = ctx, _deadline_slot,
+         _idle_slot, _notify_pid}
+      ] ->
         notify_chain(chain, ctx, prompt_seg, conn_pid)
 
       _ ->

@@ -10,3 +10,7 @@ erl_crash.dump
 .elixir_ls/
 /priv/
 .claude/
+
+# Local UAT / dev plugins — class- and game-specific patterns, not framework-shipped.
+# Drop .ex modules here and reference them by name in your profile's plugins.autoload list.
+/lib/eclipse/plugins/uat/

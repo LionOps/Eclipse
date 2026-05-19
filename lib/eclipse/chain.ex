@@ -51,6 +51,35 @@ defmodule Eclipse.Chain do
     * `:handler_fn`     — function name (atom) to dispatch to on chain completion.
     * `:notify`         — pid that receives `{:trigger_match, id, captures, seg, conn_pid}`
                           (D-09); always the plugin's own pid for declarative chains.
+    * `:cancel_on`      — list of cancel-pattern step maps (Phase 6.1 SPEC Req. 1).
+                          Each entry shape: `%{source: src, pattern: pat, modifiers: %{}}`
+                          — mirrors a step's match-eligible shape minus modifiers/
+                          effect_declared/as. `:modifiers` is present-but-empty for
+                          cancel patterns. Default `[]` (no cancel patterns). Empty
+                          list means the chain only completes on terminator-step match
+                          or `reset_on_prompt` flush. Multiple entries OR together
+                          (any match cancels the cursor). cancel_on requires a
+                          length-N chain — declaring it on a length-1 chain raises
+                          `CompileError` at validate_chain!/2. Wiring this field
+                          into runtime cursor evaluation is Plan 04's job.
+    * `:timeout`        — total chain timeout in ms (Phase 6.1 SPEC Req. 6) or `nil`.
+                          Armed on cursor write; fires `{:chain_cancelled, id, :absolute_timeout}`
+                          to `:notify` when elapsed if the cursor has not advanced
+                          past the terminator. `:infinity` at the DSL surface is
+                          normalized to `nil` here (disabled). Validation rules:
+                          length-N only (length-1 chains raise CompileError); positive
+                          integer or `:infinity` or omitted; not co-disabled with
+                          `idle_timeout` when `reset_on_prompt: false` (D-01 new class).
+                          Default `nil`. Runtime arming lands in Plan 05.
+    * `:idle_timeout`   — per-frame idle timeout in ms (Phase 6.1 SPEC Req. 7) or `nil`.
+                          Armed on every frame-advance (including initial cursor
+                          write) and re-armed on each subsequent advance; fires
+                          `{:chain_cancelled, id, :idle_timeout}` to `:notify` if the
+                          cursor doesn't advance within the window. Implicit 10_000
+                          default for any chain with `reset_on_prompt: false` (D-01;
+                          including all `:gmcp`-rooted chains by default). `:infinity`
+                          normalized to `nil`. Length-N only. Runtime arming lands
+                          in Plan 05.
   """
 
   @type step :: %{
@@ -72,7 +101,13 @@ defmodule Eclipse.Chain do
           effect: :none | :gag | {:replace, term()} | :conditional,
           reset_on_prompt: boolean(),
           handler_fn: atom(),
-          notify: pid() | nil
+          notify: pid() | nil,
+          # Phase 6.1 — chain-level controls. See @moduledoc "Fields" for semantics.
+          # `:cancel_on` entries share the step() shape minus modifiers/effect_declared/
+          # as. timer fields are nullable (nil == "disabled / not armed").
+          cancel_on: [step()],
+          timeout: pos_integer() | nil,
+          idle_timeout: pos_integer() | nil
         }
 
   @enforce_keys [
@@ -85,6 +120,11 @@ defmodule Eclipse.Chain do
     :reset_on_prompt,
     :handler_fn
   ]
+  # Phase 6.1 — three new fields with defaults so existing imperative callers
+  # of `Eclipse.Triggers.register_chain/1` (and any direct `%Eclipse.Chain{...}`
+  # construction sites) keep compiling without back-compat shims. Mixed-form
+  # defstruct: bare atoms become nil-default, keyword pairs carry explicit
+  # defaults.
   defstruct [
     :id,
     :owner,
@@ -94,6 +134,9 @@ defmodule Eclipse.Chain do
     :effect,
     :reset_on_prompt,
     :handler_fn,
-    :notify
+    :notify,
+    cancel_on: [],
+    timeout: nil,
+    idle_timeout: nil
   ]
 end

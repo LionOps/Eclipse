@@ -2,15 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
-status: in_progress
-last_updated: "2026-05-04T03:00:00.000Z"
-last_activity: 2026-05-04
+status: executing
+last_updated: "2026-05-12T13:51:07.512Z"
+last_activity: 2026-05-12 -- Phase 06.1 execution started
 progress:
-  total_phases: 12
-  completed_phases: 7
-  total_plans: 22
-  completed_plans: 13
-  percent: 67
+  total_phases: 9
+  completed_phases: 0
+  total_plans: 8
+  completed_plans: 7
+  percent: 88
 ---
 
 # Project State
@@ -18,14 +18,14 @@ progress:
 ## Project Reference
 
 **Core value:** A reliable, extensible proxy with a plugin architecture that enables game automation without being limited by client-side performance or language constraints.
-**Current focus:** Phase 06 COMPLETE (8 of 8 plans landed); Phase 07 (Events, Timers & Hot Reload) is next.
+**Current focus:** Phase 06.1 — long-running-chain-controls-inserted-replan
 
 ## Current Position
 
-Phase: 6.1 (Long-running chain controls — INSERTED, REPLAN, RE-NARROWED, not yet started); PR 18 amendment in flight as quick task 260505-itv-phase-6-1-dsl-amendment.
-Plan: 06-07 complete (Phase 6 closed); 06.1 replanned 2026-05-05 — original match_n scope obsoleted by prompt-as-flush; briefly expanded with DSL surface + MatchContext restructure on 2026-05-05; pulled both forward into a PR 18 amendment (260505-itv) so review surface stays stable; 6.1 returns to single-scope cancel_on + timeout: shape.
-Status: Phase 6 complete + PR 18 follow-up applies prompt-as-flush + length-1 effect validation + DSL/MatchContext amendment (in-progress quick task); Phase 6.1 ready to spec under narrowed cancel_on/timeout scope after the amendment merges.
-Last activity: 2026-05-11 - Completed quick task 260511-w5p: PR 19 third-pass comprehensive code review (132 commits / 41 files / 9.7K LoC) — 1 BLOCKER + 1 WARNING + 3 INFO findings, 5 atomic commits. BLOCKER: apply_effect/3 catchall (conditional resolver returning {{:replace, non_fun}, _} would crash conn — fixed by mirroring chain-side catchall + MalformedReplaceConditional fixture test). WARNING: validate_chain_step/1 now requires :modifiers (imperative API could register a step that crashed cursor walk — 2 new tests). INFO-1 (atom-table safety on register_chain/1), INFO-2 (rewrote WR-09 misdiagnosis comment), INFO-3 ({owner,id} cross-kind uniqueness doc). 418 total tests (+3 new); 0 failures; 0 credo issues; format clean. Prior: 2026-05-11 - quick task 260511-rh4 closed 11 warnings + 2 info from second-pass review.
+Phase: 06.1 (long-running-chain-controls-inserted-replan) — EXECUTING
+Plan: 1 of 8
+Status: Executing Phase 06.1
+Last activity: 2026-05-12 -- Phase 06.1 execution started
 
 Progress: [#######...] 67%  (Phases 1, 1.1, 2, 3, 4, 5, 6 complete — 7 of 12; 6.1 inserted)
 

@@ -288,6 +288,24 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadGmcpRegex)
     end
 
+    test "IN-01 — orphan cancel_on (no oc_match chain on the same def) raises CompileError" do
+      # cancel_on is chain-level metadata; it must attach to at least one
+      # oc_match chain on the same def. Without this guard the entries
+      # were silently dropped at compile time.
+      assert_raise CompileError, ~r/cancel_on.*no `oc_match` chain root/s, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.OrphanCancelOn do
+          use Eclipse.Plugin, name: :orphan_cancel_on, deps: []
+          cancel_on {:line, ~r/^You stop\\.$/}
+          def on_nothing(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.OrphanCancelOn)
+      :code.delete(Eclipse.TestPlugin.OrphanCancelOn)
+    end
+
     test "Phase 06 Req. 9 — @trigger has been removed; declaring it raises CompileError pointing at oc_match" do
       assert_raise CompileError, ~r/@trigger has been removed in Phase 6.*match/s, fn ->
         Code.eval_string("""
@@ -596,6 +614,65 @@ defmodule Eclipse.PluginTest do
       # Negative assertion: the alias is NOT a global text replacer; non-matching
       # bytes must reach the MUD verbatim.
       assert Task.await(task, 1_000) == "look\n"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Phase 6.1 Req. 10 — :chain_cancelled default handle_info clause
+  # ---------------------------------------------------------------------------
+  # Two assertions:
+  #   1. Silent absorption — a `use Eclipse.Plugin` module that defines NO
+  #      `handle_info` clauses still receives `{:chain_cancelled, _, _}` without
+  #      crashing AND without producing a `:logger` warning (no "unexpected" /
+  #      "unhandled" log substring).
+  #   2. Author-clause-first — a `use Eclipse.Plugin` module that DOES define a
+  #      `handle_info({:chain_cancelled, :my_chain, :idle_timeout}, state)`
+  #      clause matches AHEAD of the macro-injected no-op (D-02 — author
+  #      clauses in the module body precede the `__before_compile__`-injected
+  #      defaults in compiled clause order). Non-matching `:chain_cancelled`
+  #      reasons fall through to the macro default and are silently absorbed.
+  describe "Phase 6.1 Req. 10 — :chain_cancelled default handle_info clause" do
+    alias Eclipse.TestPlugin.ChainCancelObserver
+    alias Eclipse.TestPlugin.SilentChainCancel
+
+    test "default :chain_cancelled no-op silently absorbs the message (no logger warning)" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          {:ok, pid} = GenServer.start_link(SilentChainCancel, [])
+
+          send(pid, {:chain_cancelled, :anything, :absolute_timeout})
+          Process.sleep(30)
+
+          assert Process.alive?(pid),
+                 "SilentChainCancel plugin should remain alive after :chain_cancelled"
+
+          GenServer.stop(pid)
+        end)
+
+      refute log =~ "unexpected",
+             "captured log should not contain 'unexpected' (no unhandled-message warning), got: #{inspect(log)}"
+
+      refute log =~ "unhandled",
+             "captured log should not contain 'unhandled' (no unhandled-message warning), got: #{inspect(log)}"
+    end
+
+    test "author-defined :chain_cancelled handle_info clause matches AHEAD of the macro default" do
+      {:ok, pid} = GenServer.start_link(ChainCancelObserver, target: self())
+
+      try do
+        # Reason :idle_timeout — author clause matches first, sends :authored_match.
+        send(pid, {:chain_cancelled, :my_chain, :idle_timeout})
+        assert_receive :authored_match, 100
+
+        # Reason :absolute_timeout — author clause does NOT match (different reason
+        # atom); falls through to the macro-injected default no-op. No message
+        # delivered to the test process; plugin stays alive.
+        send(pid, {:chain_cancelled, :my_chain, :absolute_timeout})
+        refute_receive :authored_match, 50
+        assert Process.alive?(pid)
+      after
+        GenServer.stop(pid)
+      end
     end
   end
 end
