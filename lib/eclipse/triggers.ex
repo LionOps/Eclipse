@@ -102,6 +102,76 @@ defmodule Eclipse.Triggers do
   runtime-generated capture names lands, switch to `String.to_existing_atom/1`
   with an explicit `Module.put_attribute(:__eclipse_capture_names__, ...)`
   pre-declaration step.
+
+  ## Phase 6.2 — Lifecycle and one-shot effects
+
+  ### enable/disable lifecycle
+
+  Triggers have an `enabled` boolean field (default `true`). Disabling a
+  trigger prevents it from matching on incoming segments; re-enabling resumes
+  matching. No re-registration is required.
+
+  The typical **combat-plugin "arm during prep, enable on combat entry"**
+  pattern (`D-10`):
+
+      # In eclipse_init/1 — register born-disabled (or register then disable)
+      Eclipse.Triggers.register(%Eclipse.Trigger{id: :combat_trigger, enabled: false, ...})
+
+      # On combat entry event:
+      Eclipse.Triggers.enable(:combat_trigger)
+
+      # On combat exit:
+      Eclipse.Triggers.disable(:combat_trigger)
+
+  This pattern keeps trigger registration in `eclipse_init/1` (for restart
+  durability) while holding the trigger inactive between combat sessions.
+  Do NOT call `disable_all` or `enable_all` at combat-tick frequency — call
+  them at coarse-grained transitions (combat entry/exit) only (T-06.2-04-D1).
+
+  ### Orthogonality of enabled state and one-shot effects (D-08)
+
+  `enabled` and `effect` are **independent axes**:
+
+  - Disabling a trigger does NOT consume a pending one-shot token.
+  - Arming a one-shot (`gag_once/1,2`, `replace_once/2,3`) on a disabled
+    trigger is allowed — the next match AFTER re-enable consumes the token.
+  - There is no `{:error, :disabled}` return from any API in this module.
+
+  ### One-shot effects via `gag_once` and `replace_once`
+
+  `gag_once/1,2` and `replace_once/2,3` arm a single-fire effect on a
+  registered trigger. The effect fires on the next matching segment, then
+  the trigger automatically reverts to its original effect. Typical use:
+  suppress the response to a background query command.
+
+  **Last-call-wins semantics** (Req 8): calling `gag_once/1` twice before any
+  match replaces the pending one-shot kind but preserves `original_effect`
+  from the FIRST arm — so the eventual revert returns to the true original
+  effect, not to an intermediate one-shot kind.
+
+  **Notify-vs-revert ordering note** (WR-06): the ETS row is reverted BEFORE
+  the `{:trigger_match, id, captures, seg, conn_pid}` notify is sent — so a
+  handler that immediately re-reads `:ets.lookup(table, {owner, id})` upon
+  receiving the notify will see the reverted row (effect: original, not the
+  one-shot kind). This is per D-04 atomicity intent (single audit point for
+  the revert) but is surprising for handlers that introspect ETS state.
+
+  **Targets** (D-15 + D-18): `gag_once/1,2` and `replace_once/2,3` target
+  both `%Eclipse.Trigger{}` rows registered via `register/1` AND **length-1
+  chain markers** registered via `register_chain/1` or the `oc_match` DSL.
+  Length-N chain markers (step_count > 1) return `{:error, :requires_length_1}`.
+
+  The declarative `oc_match` DSL rejects `:gag_once` and `:replace_once` flags
+  at both positional and spec-opt surfaces (Req 10 — Plan 05). Use the runtime
+  API (`gag_once/1,2`, `replace_once/2,3`) for one-shot effects.
+
+  ### Volatility
+
+  All lifecycle state (`enabled`, `original_effect`) is ETS-backed and is
+  lost when `Eclipse.Middleware.TriggerDispatcher` restarts (same volatility
+  story as imperative `register/1` — see the "Imperative Trigger Volatility"
+  section above). Plugins that need persistent lifecycle state must re-apply
+  `disable/1` or `gag_once/1` from `eclipse_init/1`.
   """
 
   @server_line_table :eclipse_triggers_server_line
@@ -188,6 +258,157 @@ defmodule Eclipse.Triggers do
              | :effect_requires_length_1}
   def register_chain(%Eclipse.Chain{} = chain) do
     GenServer.call(Eclipse.Middleware.TriggerDispatcher, {:register_chain, chain})
+  end
+
+  # ---------------------------------------------------------------------------
+  # Phase 6.2 — Lifecycle API: enable/1,2, disable/1,2, enable_all/0,1,
+  # disable_all/0,1 + One-shot arming: gag_once/1,2, replace_once/2,3
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  Enable a trigger owned by the calling process. Returns `:ok` or
+  `{:error, :not_found}`.
+
+  Owner is inferred from `self()`. See `enable/2` for the explicit-owner form
+  (mirrors `unregister/1,2` symmetry per D-07).
+
+  ## Combat-plugin pattern (D-10)
+
+  Register born-disabled in `eclipse_init/1`, then call `enable/1` on combat
+  entry and `disable/1` on combat exit. Arming a one-shot on a disabled trigger
+  is allowed — the token survives and fires after re-enable (D-08).
+  """
+  @spec enable(atom()) :: :ok | {:error, :not_found}
+  def enable(id), do: enable(id, self())
+
+  @doc """
+  Enable a trigger owned by an explicit pid. Returns `:ok` or
+  `{:error, :not_found}`.
+  """
+  @spec enable(atom(), pid()) :: :ok | {:error, :not_found}
+  def enable(id, owner) when is_pid(owner) do
+    GenServer.call(Eclipse.Middleware.TriggerDispatcher, {:set_enabled, id, owner, true})
+  end
+
+  @doc """
+  Disable a trigger owned by the calling process. Returns `:ok` or
+  `{:error, :not_found}`.
+
+  See `enable/1` for the combat-plugin pattern and the D-08 orthogonality note.
+  """
+  @spec disable(atom()) :: :ok | {:error, :not_found}
+  def disable(id), do: disable(id, self())
+
+  @doc """
+  Disable a trigger owned by an explicit pid. Returns `:ok` or
+  `{:error, :not_found}`.
+  """
+  @spec disable(atom(), pid()) :: :ok | {:error, :not_found}
+  def disable(id, owner) when is_pid(owner) do
+    GenServer.call(Eclipse.Middleware.TriggerDispatcher, {:set_enabled, id, owner, false})
+  end
+
+  @doc """
+  Enable all triggers and chains owned by the calling process across all six
+  direction-tagged buckets. Always returns `:ok` (idempotent — calling when
+  everything is already enabled is safe).
+
+  See `enable_all/1` for the explicit-owner form.
+  """
+  @spec enable_all() :: :ok
+  def enable_all, do: enable_all(self())
+
+  @doc """
+  Enable all triggers and chains owned by an explicit pid. Always returns `:ok`.
+  """
+  @spec enable_all(pid()) :: :ok
+  def enable_all(owner) when is_pid(owner) do
+    GenServer.call(Eclipse.Middleware.TriggerDispatcher, {:set_enabled_all, owner, true})
+  end
+
+  @doc """
+  Disable all triggers and chains owned by the calling process across all six
+  direction-tagged buckets. Always returns `:ok` (idempotent).
+
+  Call at coarse-grained transitions (combat entry/exit), NOT per combat tick
+  (T-06.2-04-D1 — calling at tick frequency can saturate the dispatcher mailbox).
+  """
+  @spec disable_all() :: :ok
+  def disable_all, do: disable_all(self())
+
+  @doc """
+  Disable all triggers and chains owned by an explicit pid. Always returns `:ok`.
+  """
+  @spec disable_all(pid()) :: :ok
+  def disable_all(owner) when is_pid(owner) do
+    GenServer.call(Eclipse.Middleware.TriggerDispatcher, {:set_enabled_all, owner, false})
+  end
+
+  @doc """
+  Arm a single-fire gag effect on a trigger owned by the calling process.
+  The next matching segment applies `:gag` semantics (segment is suppressed),
+  then the trigger atomically reverts to its original effect.
+
+  Returns `:ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}`
+  (D-09 locked error set — no `:disabled` tag).
+
+  **Targets** (D-15 + D-18): arms both `%Eclipse.Trigger{}` rows registered via
+  `register/1` AND length-1 chain markers registered via `register_chain/1` or
+  the `oc_match` DSL. Length-N chains (step_count > 1) return
+  `{:error, :requires_length_1}`.
+
+  **Arming on a disabled trigger is allowed** (D-08) — the token survives and
+  fires after `enable/1`.
+
+  **Last-call-wins**: calling `gag_once/1` again before any match replaces the
+  pending kind but preserves `original_effect` from the FIRST arm.
+
+  **Declarative DSL**: `:gag_once` is runtime-only. The `oc_match` macro
+  rejects `:gag_once` as a positional flag or spec-opt with a CompileError
+  pointing here (Req 10 — Plan 05).
+  """
+  @spec gag_once(atom()) ::
+          :ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}
+  def gag_once(id), do: gag_once(id, self())
+
+  @doc """
+  Arm a single-fire gag effect on a trigger owned by an explicit pid.
+  See `gag_once/1` for full semantics.
+  """
+  @spec gag_once(atom(), pid()) ::
+          :ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}
+  def gag_once(id, owner) when is_pid(owner) do
+    GenServer.call(Eclipse.Middleware.TriggerDispatcher, {:arm_one_shot, id, owner, :gag_once})
+  end
+
+  @doc """
+  Arm a single-fire replace effect on a trigger owned by the calling process.
+  `value_or_fun` is either a binary literal (the replacement text) or a
+  `(captures, seg) -> binary()` closure. The next matching segment applies
+  `{:replace, value_or_fun}` semantics, then the trigger reverts.
+
+  Returns `:ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}`
+  (D-09 locked error set).
+
+  See `gag_once/1` for the full target + last-call-wins + D-08 notes.
+  The closure runs on the connection hot path — keep it pure (no IO, no
+  `GenServer.call`). See the hot-path warning in the module doc.
+  """
+  @spec replace_once(atom(), binary() | (list(), Eclipse.Segment.t() -> binary())) ::
+          :ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}
+  def replace_once(id, value_or_fun), do: replace_once(id, value_or_fun, self())
+
+  @doc """
+  Arm a single-fire replace effect on a trigger owned by an explicit pid.
+  See `replace_once/2` for full semantics.
+  """
+  @spec replace_once(atom(), binary() | (list(), Eclipse.Segment.t() -> binary()), pid()) ::
+          :ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}
+  def replace_once(id, value_or_fun, owner) when is_pid(owner) do
+    GenServer.call(
+      Eclipse.Middleware.TriggerDispatcher,
+      {:arm_one_shot, id, owner, {:replace_once, value_or_fun}}
+    )
   end
 
   @doc """
@@ -277,6 +498,16 @@ defmodule Eclipse.Triggers do
   @doc """
   For tests/debugging: dump every registered trigger across all six
   direction-tagged source tables. Pure ETS read.
+
+  IN-01 NOTE: chain markers (`%{__chain__: true}` rows registered via
+  `register_chain/1` or `oc_match` DSL) are NOT returned. They live alongside
+  `%Eclipse.Trigger{}` rows in the same direction-tagged buckets but are
+  filtered out by this function. As a consequence, a user who registers a
+  length-1 chain via `oc_match` and then calls `disable/1` will NOT see the
+  disabled chain in `list/0` output. For introspection across both kinds,
+  read the chain-skeleton table (`:eclipse_chain_skeletons`) directly or
+  walk the buckets via `:ets.tab2list/1` (lower-level escape hatch — no
+  stable contract).
   """
   @spec list() :: [Eclipse.Trigger.t()]
   def list do

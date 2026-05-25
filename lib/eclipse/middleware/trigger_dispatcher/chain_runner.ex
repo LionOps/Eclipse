@@ -25,6 +25,9 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
 
   require Logger
 
+  # Phase 6.2: alias for cross-module calls (revert_one_shot + table_for_direction_source).
+  alias Eclipse.Middleware.TriggerDispatcher, as: TriggerDispatcher
+
   # The conditional resolver call timeout (50ms — D-21) is owned by
   # TriggerDispatcher's `@conditional_timeout` attribute. Inlined here as a
   # bare literal so the canonical attribute lives in exactly one module per
@@ -43,9 +46,11 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
         cursor_index_table,
         chain_skeletons_table
       ) do
+    chain_id = marker.chain_id
+
     case match_chain_step(marker.source, marker.pattern, seg) do
       {:match, captures, raw, stripped} ->
-        chain = lookup_skeleton({marker.owner, marker.chain_id}, chain_skeletons_table)
+        chain = lookup_skeleton({marker.owner, chain_id}, chain_skeletons_table)
 
         if chain do
           first_step = hd(chain.steps)
@@ -65,8 +70,23 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
             # notify, no cursor write. conn_pid stays free of monitor traffic.
             # For :conditional chains the synchronous resolver IS the
             # notification (WR-04 suppression — no async :trigger_match cast).
-            {out_seg, notify?} = apply_chain_effect_with_notify_flag(chain, ctx, acc)
-            if notify?, do: notify_chain(chain, ctx, out_seg, conn_pid)
+            #
+            # Phase 6.2 D-15/D-18 correction: for length-1 chains, the marker's
+            # LIVE effect may differ from the skeleton's registration-time effect
+            # (e.g. after gag_once/replace_once is armed, the marker has :gag_once
+            # while the skeleton retains the original effect per D-18). Use the
+            # marker's current effect so one-shots arm/revert correctly without
+            # skeleton mutation. The skeleton's effect is only used as the fallback
+            # when the marker's effect matches the skeleton (no arming has occurred).
+            effective_chain =
+              if Map.get(marker, :effect) != chain.effect do
+                %{chain | effect: Map.get(marker, :effect, chain.effect)}
+              else
+                chain
+              end
+
+            {out_seg, notify?} = apply_chain_effect_with_notify_flag(effective_chain, ctx, acc)
+            if notify?, do: notify_chain(effective_chain, ctx, out_seg, conn_pid)
             out_seg
           else
             # D-01 hot path: write the cursor row AND the cursor-index entry
@@ -84,7 +104,7 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
             # HI-03 — cursor-index ETS row is `{{conn_pid, owner, chain_id}}`
             # (key-only `ordered_set`). Single-key insert; no read-modify-
             # write of a MapSet payload, so no cross-process race window.
-            key = {conn_pid, marker.owner, marker.chain_id}
+            key = {conn_pid, marker.owner, chain_id}
 
             # Phase 6.1 SPEC Req. 6/7/11 — arm absolute + idle timers BEFORE
             # the cursor insert so the slot tuples are written atomically with
@@ -152,7 +172,44 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
             acc
           end
         else
-          acc
+          # Phase 6.2 D-15 nil-skeleton fallback for length-1 one-shot markers.
+          # When marker.step_count == 1 and no skeleton is registered (e.g.
+          # test-direct-inserted markers), apply the one-shot effect directly
+          # from the marker and notify. This path is equivalent to apply_trigger/4
+          # for %Eclipse.Trigger{} structs — the marker carries all needed runtime
+          # state (effect, original_effect, notify). Production chains registered
+          # via register_chain/1 always have a skeleton so this branch is a
+          # test/recovery path only.
+          if marker.step_count == 1 do
+            # Build a minimal ctx from the match data for notification shape.
+            step_info = %{
+              source: marker.source,
+              pattern: marker.pattern,
+              modifiers: Map.get(marker, :modifiers, %{}),
+              kind: :match,
+              step_name: :match
+            }
+
+            frame = build_frame(1, captures, raw, stripped, step_info)
+
+            ctx =
+              Eclipse.MatchContext.add_frame(
+                %Eclipse.MatchContext{},
+                frame,
+                multimatch_keys(step_info)
+              )
+
+            out_seg =
+              apply_chain_effect_from_marker_with_revert(marker, chain_id, ctx, acc)
+
+            if is_pid(marker.notify) do
+              send(marker.notify, {:trigger_match, chain_id, ctx, out_seg, conn_pid})
+            end
+
+            out_seg
+          else
+            acc
+          end
         end
 
       :nomatch ->
@@ -838,6 +895,74 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
     {out_seg, false}
   end
 
+  # Phase 6.2 (D-15): One-shot revert for length-1 chains (skeleton path).
+  # Reachable from:
+  #   (a) Eclipse.Triggers.register_chain/1 with
+  #       %Eclipse.Chain{step_count: 1, effect: :gag_once | {:replace_once, _}};
+  #   (b) Eclipse.Triggers.gag_once/1 or replace_once/2 called on an
+  #       oc_match-declared length-1 chain (the marker-arming branch in
+  #       TriggerDispatcher handle_call({:arm_one_shot, ...})).
+  # NOT reachable from the oc_match macro flag/spec-opt surface — Req 10 blocks
+  # at compile time.
+  #
+  # Strategy: apply the base effect via apply_chain_effect/3, then look up the
+  # live chain-marker from the bucket (D-18: original_effect stash lives on the
+  # marker MAP, not the skeleton) to revert via the generalized revert_one_shot/1.
+  # This adds one ETS lookup per one-shot match on length-1 chains — acceptable
+  # since one-shots are rare (Req 7 design note).
+  def apply_chain_effect_with_notify_flag(
+        %Eclipse.Chain{effect: :gag_once, owner: owner, id: id, direction: dir} = chain,
+        ctx,
+        seg
+      ) do
+    out_seg = apply_chain_effect(:gag, ctx, seg)
+    # Look up the bucket-walk marker to get original_effect for revert (D-18).
+    # The skeleton's effect stays :gag_once until the next register/update cycle.
+    # One ETS lookup per one-shot match — acceptable cost (one-shots are rare).
+    # WR-05 fix: Map.fetch! (was Map.get(_, :line) default). Every step map
+    # produced by insert_chain_row/3 and the macro pipeline has :source. A
+    # silent default could misroute the lookup to the wrong bucket; a
+    # KeyError is more diagnosable.
+    step_source = chain.steps |> hd() |> Map.fetch!(:source)
+    {:ok, table} = TriggerDispatcher.table_for_direction_source(dir, step_source)
+
+    case :ets.lookup(table, {owner, id}) do
+      [{_, marker}] -> TriggerDispatcher.revert_one_shot(marker)
+      [] -> :ok
+    end
+
+    {out_seg, true}
+  end
+
+  def apply_chain_effect_with_notify_flag(
+        %Eclipse.Chain{
+          effect: {:replace_once, value_or_fun},
+          owner: owner,
+          id: id,
+          direction: dir
+        } = chain,
+        ctx,
+        seg
+      ) do
+    # CR-01 fix: delegate to {:replace_once, _} (NOT {:replace, _}). The
+    # {:replace, fun} clause is guarded by is_function(fun, 2); a literal
+    # binary would fall through to the catchall and the replacement text
+    # would be silently dropped on the wire. {:replace_once, _} at
+    # apply_chain_effect/3 below handles both literal and closure shapes.
+    out_seg = apply_chain_effect({:replace_once, value_or_fun}, ctx, seg)
+    # WR-05 fix: Map.fetch! (was Map.get(_, :line) default). See sibling
+    # clause above — silent bucket-misroute is the wrong failure mode.
+    step_source = chain.steps |> hd() |> Map.fetch!(:source)
+    {:ok, table} = TriggerDispatcher.table_for_direction_source(dir, step_source)
+
+    case :ets.lookup(table, {owner, id}) do
+      [{_, marker}] -> TriggerDispatcher.revert_one_shot(marker)
+      [] -> :ok
+    end
+
+    {out_seg, true}
+  end
+
   def apply_chain_effect_with_notify_flag(%Eclipse.Chain{effect: effect}, ctx, seg) do
     {apply_chain_effect(effect, ctx, seg), true}
   end
@@ -869,10 +994,62 @@ defmodule Eclipse.Middleware.TriggerDispatcher.ChainRunner do
     {seg, false}
   end
 
+  # Phase 6.2 D-15 nil-skeleton fallback — applies effect from a chain-marker map
+  # directly (no skeleton needed) and reverts one-shot effects via the generalized
+  # TriggerDispatcher.revert_one_shot/1. Used by maybe_start_chain/7 when
+  # lookup_skeleton/2 returns nil (test-direct-inserted markers, recovery path).
+  # Always notifies; the caller sends {:trigger_match, ...} if marker.notify is a pid.
+  # Returns the new segment.
+  defp apply_chain_effect_from_marker_with_revert(marker, chain_id, ctx, seg) do
+    # WR-04 fix: delegate to apply_chain_effect/3 for ALL effect kinds instead
+    # of inlining a parallel implementation. The {:replace_once, _} clause on
+    # apply_chain_effect/3 already handles both literal-binary and closure
+    # shapes (CR-01 fix in apply_chain_effect_with_notify_flag now delegates
+    # similarly). Single audit point for effect application semantics —
+    # divergence between sibling paths (which caused CR-01) is now structural.
+    out_seg = apply_chain_effect(marker.effect, ctx, seg)
+
+    case marker.effect do
+      e when e == :gag_once or (is_tuple(e) and elem(e, 0) == :replace_once) ->
+        TriggerDispatcher.revert_one_shot(Map.put(marker, :chain_id, chain_id))
+
+      _ ->
+        :ok
+    end
+
+    out_seg
+  end
+
   def apply_chain_effect(:none, _ctx, seg), do: seg
 
   def apply_chain_effect(:gag, _ctx, seg) do
     %{seg | flags: MapSet.put(seg.flags, :gag)}
+  end
+
+  # Phase 6.2 (D-15): One-shot effect application for apply_chain_effect/3.
+  # These clauses are used by the skeleton path (apply_chain_effect_with_notify_flag/3
+  # one-shot clauses above) AND directly by apply_chain_effect_from_marker_with_revert/4
+  # (nil-skeleton fallback for test-direct-inserted markers). The revert is NOT
+  # performed here — it is the caller's responsibility per D-04 single-audit-point.
+  def apply_chain_effect(:gag_once, _ctx, seg) do
+    %{seg | flags: MapSet.put(seg.flags, :gag)}
+  end
+
+  def apply_chain_effect({:replace_once, value_or_fun}, ctx, seg) do
+    # Delegate to the :replace handler for functions; handle literal binaries
+    # directly since apply_chain_effect({:replace, _}, ...) is guarded by
+    # is_function(_, 2) and would fall through to the catchall for literals.
+    if is_function(value_or_fun, 2) do
+      apply_chain_effect({:replace, value_or_fun}, ctx, seg)
+    else
+      case value_or_fun do
+        new_text when is_binary(new_text) ->
+          %{seg | raw_text: new_text, stripped_text: new_text}
+
+        _ ->
+          seg
+      end
+    end
   end
 
   def apply_chain_effect({:replace, fun}, ctx, seg) when is_function(fun, 2) do

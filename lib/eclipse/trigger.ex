@@ -10,6 +10,10 @@ defmodule Eclipse.Trigger do
   `:eclipse_triggers_client_gmcp` — per CONTEXT.md D-23 + REVIEW REVISION
   (Concern #2 — latency budget protection) + Phase 6 D-04 + D-05.
 
+  Phase 6.2 — runtime lifecycle (enabled) and one-shot effect stash
+  (original_effect) fields added per SPEC Reqs 1 + 6. Defaults preserve
+  pre-6.2 semantics (every row enabled; no one-shot pending).
+
   ## Fields
 
     * `:id`      — unique-per-owner trigger identifier (atom). Auto-derived
@@ -43,10 +47,29 @@ defmodule Eclipse.Trigger do
                      (Plan 05 macros; WR-08 renamed from `@alias`). NOT in
                      `@enforce_keys` — the default preserves 5.2 caller
                      compatibility.
+    * `:enabled` — boolean lifecycle flag (Phase 6.2 SPEC Req 1). Default
+                   `true`. When `false`, the hot-path bucket walk skips this
+                   row — no effect applied, no notify sent. Flipped via
+                   `Eclipse.Triggers.enable/1,2` and `disable/1,2`. NOT in
+                   `@enforce_keys` — existing construction sites compile
+                   unchanged.
+    * `:original_effect` — stash slot for one-shot effect arming (Phase 6.2
+                           SPEC Req 6). Default `nil` (no one-shot pending).
+                           Set by `Eclipse.Triggers.gag_once/1,2` and
+                           `replace_once/2,3`; cleared atomically after the
+                           one-shot match fires. NOT in `@enforce_keys`. NOT
+                           added to `%Eclipse.Chain{}` (length-1 only per
+                           SPEC Req 11 / D-18).
   """
 
   @type direction :: :server | :client
-  @type effect :: :none | :gag | {:replace, term()} | :conditional
+  @type effect ::
+          :none
+          | :gag
+          | {:replace, (list(), Eclipse.Segment.t() -> binary())}
+          | :conditional
+          | :gag_once
+          | {:replace_once, binary() | (list(), Eclipse.Segment.t() -> binary())}
   @type source :: :line | :prompt | :gmcp
   @type t :: %__MODULE__{
           id: atom(),
@@ -55,7 +78,9 @@ defmodule Eclipse.Trigger do
           effect: effect(),
           notify: pid() | nil,
           owner: pid(),
-          direction: direction()
+          direction: direction(),
+          enabled: boolean(),
+          original_effect: nil | effect()
         }
 
   @enforce_keys [:id, :source, :pattern, :owner]
@@ -65,5 +90,7 @@ defmodule Eclipse.Trigger do
             effect: :none,
             notify: nil,
             owner: nil,
-            direction: :server
+            direction: :server,
+            enabled: true,
+            original_effect: nil
 end

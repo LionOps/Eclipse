@@ -13,6 +13,7 @@ defmodule Eclipse.TriggersTest do
   use ExUnit.Case, async: false
   @moduletag :triggers
 
+  alias Eclipse.Middleware.TriggerDispatcher
   alias Eclipse.Trigger, as: T
 
   setup tags do
@@ -967,6 +968,1036 @@ defmodule Eclipse.TriggersTest do
       # HI-02 — chain skeletons cleaned up from `:eclipse_chain_skeletons` ETS.
       assert :ets.lookup(:eclipse_chain_skeletons, {owner_pid, :s1}) == []
       assert :ets.lookup(:eclipse_chain_skeletons, {owner_pid, :c2}) == []
+    end
+  end
+
+  # ==========================================================================
+  # Phase 6.2 — RED test stubs for lifecycle API, arming API, and register_chain
+  # length-1 enforcement. All describes are skipped until downstream plans
+  # (Plan 03 structs, Plan 04 API, Plan 05 validation) land the production code.
+  #
+  # Skip pattern: @tag :skip above each describe + @describetag :skip inside
+  # (belt-and-suspenders per Phase 6 Plan 01 precedent).
+  #
+  # No `:disabled` error tag referenced anywhere — per D-09, the error set for
+  # arming API is {:error, :not_found | :incompatible_with_conditional | :requires_length_1}.
+  # ==========================================================================
+
+  describe "Phase 6.2 — Eclipse.Triggers enable/disable lifecycle" do
+    @tag :needs_dispatcher
+    test "enable(id) on a registered Trigger returns :ok and ETS row has enabled: true (Req 3)" do
+      {:ok, :en01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :en01,
+          source: :line,
+          pattern: ~r/^enable_test$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.enable(:en01)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :en01})
+      assert row.enabled == true
+    end
+
+    @tag :needs_dispatcher
+    test "disable(id) on a registered Trigger returns :ok and ETS row has enabled: false (Req 3)" do
+      {:ok, :dis01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :dis01,
+          source: :line,
+          pattern: ~r/^disable_test$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.disable(:dis01)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :dis01})
+      assert row.enabled == false
+    end
+
+    @tag :needs_dispatcher
+    test "enable(:nonexistent) returns {:error, :not_found} (Req 3 error path)" do
+      assert {:error, :not_found} = Eclipse.Triggers.enable(:nonexistent_trigger_id)
+    end
+
+    @tag :needs_dispatcher
+    test "enable/2 + disable/2 accept explicit owner pid (Req 3 cross-owner inference symmetry)" do
+      parent = self()
+
+      {owner_pid, _ref} =
+        spawn_monitor(fn ->
+          {:ok, :eo01} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :eo01,
+              source: :line,
+              pattern: ~r/^explicit_owner$/,
+              owner: self()
+            })
+
+          send(parent, {:registered, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:registered, ^owner_pid}, 500
+
+      assert :ok = Eclipse.Triggers.disable(:eo01, owner_pid)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {owner_pid, :eo01})
+      assert row.enabled == false
+
+      assert :ok = Eclipse.Triggers.enable(:eo01, owner_pid)
+      [{_, row2}] = :ets.lookup(:eclipse_triggers_server_line, {owner_pid, :eo01})
+      assert row2.enabled == true
+      send(owner_pid, :die)
+    end
+
+    @tag :needs_dispatcher
+    test "cross-owner isolation — disable(id, owner_b) only flips owner_b's row (SPEC acceptance row 21)" do
+      parent = self()
+
+      {owner_a, _} =
+        spawn_monitor(fn ->
+          {:ok, :iso01} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :iso01,
+              source: :line,
+              pattern: ~r/^iso$/,
+              owner: self()
+            })
+
+          send(parent, {:registered_a, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      {owner_b, _} =
+        spawn_monitor(fn ->
+          {:ok, :iso01} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :iso01,
+              source: :line,
+              pattern: ~r/^iso$/,
+              owner: self()
+            })
+
+          send(parent, {:registered_b, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:registered_a, ^owner_a}, 500
+      assert_receive {:registered_b, ^owner_b}, 500
+
+      # Disable only owner_b's row
+      assert :ok = Eclipse.Triggers.disable(:iso01, owner_b)
+
+      [{_, row_a}] = :ets.lookup(:eclipse_triggers_server_line, {owner_a, :iso01})
+      [{_, row_b}] = :ets.lookup(:eclipse_triggers_server_line, {owner_b, :iso01})
+
+      assert row_a.enabled == true
+      assert row_b.enabled == false
+
+      send(owner_a, :die)
+      send(owner_b, :die)
+    end
+  end
+
+  describe "Phase 6.2 — Eclipse.Triggers enable_all/disable_all bulk lifecycle" do
+    @tag :needs_dispatcher
+    test "disable_all() flips all 5 caller-owned rows to enabled: false; returns :ok (Req 4 acceptance)" do
+      # Register 3 triggers + 2 chains = 5 rows across multiple buckets
+      {:ok, :bulk01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :bulk01,
+          source: :line,
+          pattern: ~r/^b1$/,
+          owner: self()
+        })
+
+      {:ok, :bulk02} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :bulk02,
+          source: :prompt,
+          pattern: ~r/^b2$/,
+          owner: self(),
+          direction: :client
+        })
+
+      {:ok, :bulk03} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :bulk03,
+          source: :gmcp,
+          pattern: "Bulk.Three",
+          owner: self()
+        })
+
+      {:ok, :bulk_c1} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :bulk_c1,
+          owner: self(),
+          direction: :server,
+          steps: [%{source: :line, pattern: ~r/^c1$/, modifiers: %{}}],
+          step_count: 1,
+          effect: :none,
+          reset_on_prompt: true,
+          handler_fn: :on_bulk_c1
+        })
+
+      {:ok, :bulk_c2} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :bulk_c2,
+          owner: self(),
+          direction: :client,
+          steps: [
+            %{source: :line, pattern: ~r/^c2a$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^c2b$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :none,
+          reset_on_prompt: false,
+          handler_fn: :on_bulk_c2
+        })
+
+      assert :ok = Eclipse.Triggers.disable_all()
+
+      # All 5 rows must have enabled: false
+      [{_, r01}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :bulk01})
+      [{_, r02}] = :ets.lookup(:eclipse_triggers_client_prompt, {self(), :bulk02})
+      [{_, r03}] = :ets.lookup(:eclipse_triggers_server_gmcp, {self(), :bulk03})
+      [{_, rc1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :bulk_c1})
+      [{_, rc2}] = :ets.lookup(:eclipse_triggers_client_line, {self(), :bulk_c2})
+
+      assert Map.get(r01, :enabled) == false
+      assert Map.get(r02, :enabled) == false
+      assert Map.get(r03, :enabled) == false
+      assert Map.get(rc1, :enabled) == false
+      assert Map.get(rc2, :enabled) == false
+    end
+
+    @tag :needs_dispatcher
+    test "idempotency — second disable_all() returns :ok; rows stay enabled: false (Req 4 acceptance)" do
+      {:ok, :idem01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :idem01,
+          source: :line,
+          pattern: ~r/^idem$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.disable_all()
+      assert :ok = Eclipse.Triggers.disable_all()
+
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :idem01})
+      assert Map.get(row, :enabled) == false
+    end
+
+    @tag :needs_dispatcher
+    test "disable_all() does not touch other owners' rows (Req 4 isolation)" do
+      parent = self()
+
+      {other_pid, _} =
+        spawn_monitor(fn ->
+          {:ok, :other01} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :other01,
+              source: :line,
+              pattern: ~r/^other$/,
+              owner: self()
+            })
+
+          send(parent, {:registered, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:registered, ^other_pid}, 500
+
+      {:ok, :caller01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :caller01,
+          source: :line,
+          pattern: ~r/^caller$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.disable_all()
+
+      [{_, caller_row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :caller01})
+      [{_, other_row}] = :ets.lookup(:eclipse_triggers_server_line, {other_pid, :other01})
+
+      assert Map.get(caller_row, :enabled) == false
+      # Other owner's row must be untouched (still default enabled: true)
+      assert Map.get(other_row, :enabled, true) == true
+
+      send(other_pid, :die)
+    end
+
+    @tag :needs_dispatcher
+    test "enable_all/1 + disable_all/1 accept explicit owner pid" do
+      parent = self()
+
+      {owner_pid, _} =
+        spawn_monitor(fn ->
+          {:ok, :ea01} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :ea01,
+              source: :line,
+              pattern: ~r/^ea01$/,
+              owner: self()
+            })
+
+          send(parent, {:registered, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:registered, ^owner_pid}, 500
+
+      assert :ok = Eclipse.Triggers.disable_all(owner_pid)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {owner_pid, :ea01})
+      assert Map.get(row, :enabled) == false
+
+      assert :ok = Eclipse.Triggers.enable_all(owner_pid)
+      [{_, row2}] = :ets.lookup(:eclipse_triggers_server_line, {owner_pid, :ea01})
+      assert Map.get(row2, :enabled) == true
+
+      send(owner_pid, :die)
+    end
+  end
+
+  describe "Phase 6.2 — Eclipse.Triggers gag_once / replace_once arming API" do
+    @tag :needs_dispatcher
+    test "gag_once(id) on Trigger with effect: :none returns :ok; ETS row has effect: :gag_once, original_effect: :none (Req 8 acceptance row 1)" do
+      {:ok, :go01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :go01,
+          source: :line,
+          pattern: ~r/^go01$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.gag_once(:go01)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :go01})
+      assert row.effect == :gag_once
+      assert row.original_effect == :none
+    end
+
+    @tag :needs_dispatcher
+    test "replace_once(id, X) on Trigger with effect: {:replace, fn} returns :ok; ETS row has effect: {:replace_once, X}, original_effect: {:replace, fn} (Req 8 row 2)" do
+      replace_fn = fn _captures, seg -> seg.raw_text end
+
+      {:ok, :ro01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :ro01,
+          source: :line,
+          pattern: ~r/^ro01$/,
+          owner: self(),
+          effect: {:replace, replace_fn}
+        })
+
+      assert :ok = Eclipse.Triggers.replace_once(:ro01, "REPLACED")
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ro01})
+      assert row.effect == {:replace_once, "REPLACED"}
+      assert row.original_effect == {:replace, replace_fn}
+    end
+
+    @tag :needs_dispatcher
+    test "repeated gag_once before any match — second call preserves original_effect from first arm (Req 8 row 3 + SPEC row 13)" do
+      {:ok, :rgo01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :rgo01,
+          source: :line,
+          pattern: ~r/^rgo01$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.gag_once(:rgo01)
+      [{_, row1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :rgo01})
+      first_original = row1.original_effect
+
+      # Second call: kind stays :gag_once, original_effect preserved from first arm
+      assert :ok = Eclipse.Triggers.gag_once(:rgo01)
+      [{_, row2}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :rgo01})
+      assert row2.effect == :gag_once
+      assert row2.original_effect == first_original
+    end
+
+    @tag :needs_dispatcher
+    test "replace_once(id, fn captures, seg -> seg.raw_text <> '!' end) returns :ok; ETS row has {:replace_once, <fun>} (SPEC row 12 closure variant)" do
+      closure = fn _captures, seg -> seg.raw_text <> "!" end
+
+      {:ok, :roc01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :roc01,
+          source: :line,
+          pattern: ~r/^roc01$/,
+          owner: self()
+        })
+
+      assert :ok = Eclipse.Triggers.replace_once(:roc01, closure)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :roc01})
+      assert match?({:replace_once, f} when is_function(f, 2), row.effect)
+    end
+
+    @tag :needs_dispatcher
+    test "gag_once(:nonexistent) returns {:error, :not_found} (Req 8 error)" do
+      assert {:error, :not_found} = Eclipse.Triggers.gag_once(:nonexistent_for_gag_once)
+    end
+
+    @tag :needs_dispatcher
+    test "gag_once(id) on a :conditional trigger returns {:error, :incompatible_with_conditional}; ETS row's effect unchanged (Req 9 + SPEC row 14)" do
+      {:ok, :cond01} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :cond01,
+          source: :line,
+          pattern: ~r/^cond01$/,
+          owner: self(),
+          effect: :conditional,
+          notify: self()
+        })
+
+      assert {:error, :incompatible_with_conditional} = Eclipse.Triggers.gag_once(:cond01)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :cond01})
+      assert row.effect == :conditional
+    end
+
+    @tag :needs_dispatcher
+    test "gag_once/2 + replace_once/3 accept explicit owner pid" do
+      parent = self()
+
+      {owner_pid, _} =
+        spawn_monitor(fn ->
+          {:ok, :ep01} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :ep01,
+              source: :line,
+              pattern: ~r/^ep01$/,
+              owner: self()
+            })
+
+          send(parent, {:registered, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:registered, ^owner_pid}, 500
+
+      assert :ok = Eclipse.Triggers.gag_once(:ep01, owner_pid)
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {owner_pid, :ep01})
+      assert row.effect == :gag_once
+
+      send(owner_pid, :die)
+    end
+  end
+
+  describe "Phase 6.2 — Eclipse.Triggers.register_chain/1 length-1 enforcement for one-shot effects" do
+    @tag :needs_dispatcher
+    test "register_chain with step_count: 2 and effect: :gag_once returns {:error, :effect_requires_length_1} (Req 11 + SPEC row 20)" do
+      result =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :rc_gag_once,
+          owner: self(),
+          direction: :server,
+          steps: [
+            %{source: :line, pattern: ~r/^a$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^b$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :gag_once,
+          reset_on_prompt: false,
+          handler_fn: :on_rc_gag_once
+        })
+
+      assert result == {:error, :effect_requires_length_1}
+    end
+
+    @tag :needs_dispatcher
+    test "register_chain with step_count: 2 and effect: {:replace_once, X} returns {:error, :effect_requires_length_1} (Req 11 replace_once variant)" do
+      result =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :rc_replace_once,
+          owner: self(),
+          direction: :server,
+          steps: [
+            %{source: :line, pattern: ~r/^a$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^b$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: {:replace_once, "X"},
+          reset_on_prompt: false,
+          handler_fn: :on_rc_replace_once
+        })
+
+      assert result == {:error, :effect_requires_length_1}
+    end
+  end
+
+  # ==========================================================================
+  # Phase 6.2 — UAT regression (ROADMAP targets 1-9 + chain-marker one-shot
+  # coverage). 12 named tests asserting the four-piece ROADMAP scope
+  # (lifecycle + spec-opt + gag_once + replace_once) end-to-end against the
+  # shipped surface from Plans 02-05. No skip tags — these are GREEN tests.
+  #
+  # UAT-1 through UAT-9: ROADMAP §"UAT regression targets" items 1-9.
+  # UAT-10 through UAT-12: cross-AI review Finding #2 (06.2-REVIEWS.md) —
+  #   declarative oc_match + gag_once path, imperative register_chain
+  #   length-1 one-shot path, and D-08 orthogonality via imperative chain.
+  # ==========================================================================
+
+  describe "Phase 6.2 — UAT regression (ROADMAP targets 1-9 + chain-marker one-shot coverage)" do
+    @describetag :needs_dispatcher
+
+    test "UAT-1: length-1 trigger lifecycle (enabled: false → enable → disable → no-notify resumes)" do
+      # Register a trigger with enabled: false
+      {:ok, :uat1} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat1,
+          source: :line,
+          pattern: ~r/^uat1_line$/,
+          owner: self(),
+          notify: self(),
+          enabled: false
+        })
+
+      seg = Eclipse.Segment.line("uat1_line", "uat1_line")
+
+      # Disabled: matching segment produces no {:trigger_match, ...} cast
+      TriggerDispatcher.process(seg, nil)
+      refute_receive {:trigger_match, :uat1, _, _, _}, 50
+
+      # Enable: matching segment now produces notify
+      assert :ok = Eclipse.Triggers.enable(:uat1)
+      TriggerDispatcher.process(seg, nil)
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat1, _, _, ^conn_pid}, 200
+
+      # Disable again: no notify resumes
+      assert :ok = Eclipse.Triggers.disable(:uat1)
+      TriggerDispatcher.process(seg, nil)
+      refute_receive {:trigger_match, :uat1, _, _, _}, 50
+    end
+
+    test "UAT-2: length-N chain disabled BEFORE first match → no cursor written" do
+      # Register a 2-step chain with enabled: false
+      {:ok, :uat2} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :uat2,
+          owner: self(),
+          direction: :server,
+          steps: [
+            %{source: :line, pattern: ~r/^uat2_step1$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^uat2_step2$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :none,
+          enabled: false,
+          reset_on_prompt: true,
+          handler_fn: :on_uat2,
+          notify: nil
+        })
+
+      _ = :uat2
+      seg = Eclipse.Segment.line("uat2_step1", "uat2_step1")
+      TriggerDispatcher.process(seg, nil)
+
+      # No cursor must be written — disabled chain does not start
+      assert :ets.match(:eclipse_chain_cursors, {{:_, self(), :uat2}, :_, :_, :_, :_, :_}) == []
+    end
+
+    test "UAT-3: length-N chain disabled MID-CHAIN (cursor in flight) → cursor advances and chain completes" do
+      # Register a 2-step chain, enabled: true
+      {:ok, :uat3} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :uat3,
+          owner: self(),
+          direction: :server,
+          steps: [
+            %{source: :line, pattern: ~r/^uat3_step1$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^uat3_step2$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :none,
+          reset_on_prompt: true,
+          handler_fn: :on_uat3,
+          notify: self()
+        })
+
+      # Advance to step 1 — cursor is now in-flight
+      seg1 = Eclipse.Segment.line("uat3_step1", "uat3_step1")
+      TriggerDispatcher.process(seg1, nil)
+
+      # Cursor should exist now
+      assert :ets.match(:eclipse_chain_cursors, {{:_, self(), :uat3}, :_, :_, :_, :_, :_}) != []
+
+      # Now disable the chain (mid-flight)
+      assert :ok = Eclipse.Triggers.disable(:uat3)
+
+      # Send the terminator step — D-08: in-flight cursor runs to completion
+      seg2 = Eclipse.Segment.line("uat3_step2", "uat3_step2")
+      TriggerDispatcher.process(seg2, nil)
+
+      # Chain fires and completes
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat3, _, _, ^conn_pid}, 200
+
+      # Cursor is cleared after completion
+      assert :ets.match(:eclipse_chain_cursors, {{:_, self(), :uat3}, :_, :_, :_, :_, :_}) == []
+    end
+
+    test "UAT-4: enable_all / disable_all from plugin's own context flips all 5 rows; other plugins untouched" do
+      parent = self()
+
+      # Register 1 trigger owned by another process (must stay untouched)
+      {other_pid, _} =
+        spawn_monitor(fn ->
+          {:ok, :uat4_other} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :uat4_other,
+              source: :line,
+              pattern: ~r/^uat4_other$/,
+              owner: self()
+            })
+
+          send(parent, {:other_registered, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:other_registered, ^other_pid}, 500
+
+      # Register 3 triggers + 2 chains owned by self()
+      {:ok, :uat4_t1} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat4_t1,
+          source: :line,
+          pattern: ~r/^uat4_t1$/,
+          owner: self()
+        })
+
+      {:ok, :uat4_t2} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat4_t2,
+          source: :prompt,
+          pattern: ~r/^uat4_t2$/,
+          owner: self()
+        })
+
+      {:ok, :uat4_t3} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat4_t3,
+          source: :gmcp,
+          pattern: "UAT4.Three",
+          owner: self()
+        })
+
+      {:ok, :uat4_c1} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :uat4_c1,
+          owner: self(),
+          direction: :server,
+          steps: [%{source: :line, pattern: ~r/^uat4_c1$/, modifiers: %{}}],
+          step_count: 1,
+          effect: :none,
+          reset_on_prompt: true,
+          handler_fn: :on_uat4_c1,
+          notify: nil
+        })
+
+      {:ok, :uat4_c2} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :uat4_c2,
+          owner: self(),
+          direction: :client,
+          steps: [
+            %{source: :line, pattern: ~r/^uat4_c2a$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^uat4_c2b$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :none,
+          reset_on_prompt: false,
+          handler_fn: :on_uat4_c2,
+          notify: nil
+        })
+
+      _ = {:uat4_t1, :uat4_t2, :uat4_t3, :uat4_c1, :uat4_c2}
+
+      # disable_all() must flip all 5 self()-owned rows
+      assert :ok = Eclipse.Triggers.disable_all()
+
+      [{_, r_t1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat4_t1})
+      [{_, r_t2}] = :ets.lookup(:eclipse_triggers_server_prompt, {self(), :uat4_t2})
+      [{_, r_t3}] = :ets.lookup(:eclipse_triggers_server_gmcp, {self(), :uat4_t3})
+      [{_, r_c1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat4_c1})
+      [{_, r_c2}] = :ets.lookup(:eclipse_triggers_client_line, {self(), :uat4_c2})
+
+      assert Map.get(r_t1, :enabled) == false
+      assert Map.get(r_t2, :enabled) == false
+      assert Map.get(r_t3, :enabled) == false
+      assert Map.get(r_c1, :enabled) == false
+      assert Map.get(r_c2, :enabled) == false
+
+      # Other owner's row must be untouched
+      [{_, r_other}] = :ets.lookup(:eclipse_triggers_server_line, {other_pid, :uat4_other})
+      assert Map.get(r_other, :enabled, true) == true
+
+      send(other_pid, :die)
+    end
+
+    test "UAT-5: cross-plugin disable(id, other_owner_pid) flips only that owner's row" do
+      parent = self()
+
+      # Register the SAME id under owner_a (separate process)
+      {owner_a, _} =
+        spawn_monitor(fn ->
+          {:ok, :uat5_id} =
+            Eclipse.Triggers.register(%Eclipse.Trigger{
+              id: :uat5_id,
+              source: :line,
+              pattern: ~r/^uat5$/,
+              owner: self()
+            })
+
+          send(parent, {:registered_a, self()})
+          receive do: (:die -> :ok)
+        end)
+
+      assert_receive {:registered_a, ^owner_a}, 500
+
+      # Register the SAME id under self() (owner_b = self())
+      {:ok, :uat5_id} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat5_id,
+          source: :line,
+          pattern: ~r/^uat5$/,
+          owner: self()
+        })
+
+      # Disable only owner_a's row
+      assert :ok = Eclipse.Triggers.disable(:uat5_id, owner_a)
+
+      [{_, row_a}] = :ets.lookup(:eclipse_triggers_server_line, {owner_a, :uat5_id})
+      [{_, row_self}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat5_id})
+
+      assert Map.get(row_a, :enabled) == false
+      assert Map.get(row_self, :enabled, true) == true
+
+      send(owner_a, :die)
+    end
+
+    test "UAT-6: gag_once on length-1 :none-effect trigger → gag applied + handler fires + ETS reverts; second segment passes through" do
+      {:ok, :uat6} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat6,
+          source: :line,
+          pattern: ~r/^uat6_line$/,
+          owner: self(),
+          notify: self(),
+          effect: :none
+        })
+
+      assert :ok = Eclipse.Triggers.gag_once(:uat6)
+
+      seg = Eclipse.Segment.line("uat6_line", "uat6_line")
+
+      # First match: gag applied, handler fires, ETS reverts
+      out1 = TriggerDispatcher.process(seg, nil)
+      assert Eclipse.Segment.gagged?(out1)
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat6, _, _, ^conn_pid}, 200
+
+      [{_, row1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat6})
+      assert row1.effect == :none
+      assert Map.get(row1, :original_effect) == nil
+
+      # Second match: passes through normally (no gag)
+      out2 = TriggerDispatcher.process(seg, nil)
+      refute Eclipse.Segment.gagged?(out2)
+
+      [{_, row2}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat6})
+      assert row2.effect == :none
+      assert Map.get(row2, :original_effect) == nil
+    end
+
+    test "UAT-7: replace_once with literal AND with closure form — each applied once then reverted" do
+      seg_text = "uat7_line"
+      seg = Eclipse.Segment.line(seg_text, seg_text)
+
+      # Sub-test A: literal replace_once
+      {:ok, :uat7_lit} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat7_lit,
+          source: :line,
+          pattern: ~r/^uat7_line$/,
+          owner: self(),
+          notify: self(),
+          effect: :none
+        })
+
+      assert :ok = Eclipse.Triggers.replace_once(:uat7_lit, "REPLACED")
+      out_a = TriggerDispatcher.process(seg, nil)
+      assert out_a.raw_text == "REPLACED"
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat7_lit, _, _, ^conn_pid}, 200
+
+      [{_, row_a}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat7_lit})
+      assert row_a.effect == :none
+      assert Map.get(row_a, :original_effect) == nil
+
+      # Unregister to avoid interference with Sub-test B
+      :ok = Eclipse.Triggers.unregister(:uat7_lit)
+
+      # Sub-test B: closure replace_once
+      {:ok, :uat7_cls} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat7_cls,
+          source: :line,
+          pattern: ~r/^uat7_line$/,
+          owner: self(),
+          notify: self(),
+          effect: :none
+        })
+
+      assert :ok =
+               Eclipse.Triggers.replace_once(:uat7_cls, fn _captures, s -> s.raw_text <> "!" end)
+
+      out_b = TriggerDispatcher.process(seg, nil)
+      assert out_b.raw_text == "uat7_line!"
+      assert_receive {:trigger_match, :uat7_cls, _, _, ^conn_pid}, 200
+
+      [{_, row_b}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat7_cls})
+      assert row_b.effect == :none
+      assert Map.get(row_b, :original_effect) == nil
+
+      # Second segment for cls: passes through normally
+      out_b2 = TriggerDispatcher.process(seg, nil)
+      assert out_b2.raw_text == seg_text
+    end
+
+    test "UAT-8: gag_once over a :replace-declared trigger stashes {:replace, fn} and restores it (not :none)" do
+      replace_fn = fn _captures, s -> s.raw_text end
+
+      {:ok, :uat8} =
+        Eclipse.Triggers.register(%Eclipse.Trigger{
+          id: :uat8,
+          source: :line,
+          pattern: ~r/^uat8_line$/,
+          owner: self(),
+          notify: self(),
+          effect: {:replace, replace_fn}
+        })
+
+      # Arm gag_once on a :replace trigger
+      assert :ok = Eclipse.Triggers.gag_once(:uat8)
+
+      [{_, armed}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat8})
+      assert armed.effect == :gag_once
+      assert armed.original_effect == {:replace, replace_fn}
+
+      # Fire: gag applied, handler fires, ETS reverts to {:replace, fn} (NOT :none)
+      seg = Eclipse.Segment.line("uat8_line", "uat8_line")
+      out = TriggerDispatcher.process(seg, nil)
+      assert Eclipse.Segment.gagged?(out)
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat8, _, _, ^conn_pid}, 200
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat8})
+      assert reverted.effect == {:replace, replace_fn}
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "UAT-9: compile-time rejection of declarative :gag_once at both surfaces (positional + spec-opt)" do
+      # IN-03 fix: replace the symmetric-alternation regex with two
+      # independent substring assertions for clarity. The previous regex
+      # accepted degenerate orderings; this form fails loudly if EITHER
+      # the keyword OR the corrective API pointer is missing from the
+      # error message.
+
+      # Positional flag surface: oc_match SPEC, :gag_once
+      err1 =
+        assert_raise CompileError, fn ->
+          Code.eval_string("""
+          defmodule Eclipse.TestPlugin.UAT9GagOncePositional do
+            use Eclipse.Plugin, name: :uat9_gag_once_positional, deps: []
+            oc_match {:line, ~r/^x$/}, :gag_once
+            def on_x(_, _, _, state), do: {:ok, state}
+          end
+          """)
+        end
+
+      assert err1.description =~ "gag_once"
+      assert err1.description =~ "Eclipse.Triggers.gag_once"
+
+      # Spec-opt surface: oc_match {SPEC, gag_once: true}
+      err2 =
+        assert_raise CompileError, fn ->
+          Code.eval_string("""
+          defmodule Eclipse.TestPlugin.UAT9GagOnceSpecOpt do
+            use Eclipse.Plugin, name: :uat9_gag_once_spec_opt, deps: []
+            oc_match {:line, ~r/^x$/, gag_once: true}
+            def on_x(_, _, _, state), do: {:ok, state}
+          end
+          """)
+        end
+
+      assert err2.description =~ "gag_once"
+      assert err2.description =~ "Eclipse.Triggers.gag_once"
+    after
+      :code.purge(Eclipse.TestPlugin.UAT9GagOncePositional)
+      :code.delete(Eclipse.TestPlugin.UAT9GagOncePositional)
+      :code.purge(Eclipse.TestPlugin.UAT9GagOnceSpecOpt)
+      :code.delete(Eclipse.TestPlugin.UAT9GagOnceSpecOpt)
+    end
+
+    # UAT-10 through UAT-12 — cross-AI review Finding #2 (06.2-REVIEWS.md):
+    # declarative oc_match + gag_once path (D-15), imperative register_chain
+    # length-1 one-shot path, and D-08 orthogonality via imperative chain path.
+
+    test "UAT-10: declarative length-1 chain (oc_match) + gag_once via runtime API → marker armed + reverts via chain-runner path" do
+      alias Eclipse.TestPlugin.UAT10GagOnceDeclarative
+
+      # Compile a test plugin with a length-1 oc_match declaration.
+      # The plugin's __eclipse_register_chains__/0 is called from the test
+      # process so that notify = self() = test pid, enabling assert_receive.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.UAT10GagOnceDeclarative do
+        use Eclipse.Plugin, name: :uat10_gag_once_declarative, deps: []
+        oc_match {:line, ~r/^trigger_uat10$/}
+        def on_trigger_uat10(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      UAT10GagOnceDeclarative.__eclipse_register_chains__()
+      owner = self()
+
+      # Lookup the chain-marker — it is a chain-marker map (__chain__: true)
+      # with step_count: 1 and effect: :none (default)
+      [{_, marker_before}] =
+        :ets.lookup(:eclipse_triggers_server_line, {owner, :on_trigger_uat10})
+
+      assert Map.get(marker_before, :__chain__) == true
+      assert Map.get(marker_before, :step_count) == 1
+      assert Map.get(marker_before, :effect) == :none
+      assert Map.get(marker_before, :original_effect) == nil
+
+      # Arm via the runtime API (D-15: targets length-1 chain markers)
+      assert :ok = Eclipse.Triggers.gag_once(:on_trigger_uat10, owner)
+
+      [{_, armed}] =
+        :ets.lookup(:eclipse_triggers_server_line, {owner, :on_trigger_uat10})
+
+      assert Map.get(armed, :effect) == :gag_once
+      assert Map.get(armed, :original_effect) == :none
+
+      # Fire: chain-runner path applies gag, sends trigger_match, reverts marker
+      seg = Eclipse.Segment.line("trigger_uat10", "trigger_uat10")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert Eclipse.Segment.gagged?(out)
+      conn_pid = self()
+      assert_receive {:trigger_match, :on_trigger_uat10, _, _, ^conn_pid}, 200
+
+      [{_, reverted}] =
+        :ets.lookup(:eclipse_triggers_server_line, {owner, :on_trigger_uat10})
+
+      assert Map.get(reverted, :effect) == :none
+      assert Map.get(reverted, :original_effect) == nil
+
+      # Second match: no gag (single-segment-window invariant)
+      out2 = TriggerDispatcher.process(seg, nil)
+      refute Eclipse.Segment.gagged?(out2)
+    after
+      :code.purge(Eclipse.TestPlugin.UAT10GagOnceDeclarative)
+      :code.delete(Eclipse.TestPlugin.UAT10GagOnceDeclarative)
+    end
+
+    test "UAT-11: imperative register_chain length-1 + one-shot effect → end-to-end revert via chain-runner path" do
+      # register_chain with step_count: 1 and effect: :gag_once is permitted
+      # (Plan 04 Task 1's validate_chain_effect/1 length-1 acceptance)
+      assert {:ok, :uat11_imp} =
+               Eclipse.Triggers.register_chain(%Eclipse.Chain{
+                 id: :uat11_imp,
+                 owner: self(),
+                 direction: :server,
+                 steps: [%{source: :line, pattern: ~r/^uat11_line$/, modifiers: %{}}],
+                 step_count: 1,
+                 effect: :gag_once,
+                 reset_on_prompt: true,
+                 handler_fn: :on_uat11_imp,
+                 notify: self()
+               })
+
+      # Chain-marker is written with effect: :gag_once, original_effect: nil
+      # (no separate arming step — effect is the registration-time effect)
+      [{_, marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat11_imp})
+      assert Map.get(marker, :__chain__) == true
+      assert Map.get(marker, :effect) == :gag_once
+      assert Map.get(marker, :original_effect) == nil
+
+      # Fire: gag applied via chain-runner :gag_once path
+      seg = Eclipse.Segment.line("uat11_line", "uat11_line")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert Eclipse.Segment.gagged?(out)
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat11_imp, _, _, ^conn_pid}, 200
+
+      # Marker reverts: effect: :none (|| :none defensive default — original_effect was nil)
+      [{_, reverted_marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat11_imp})
+      assert Map.get(reverted_marker, :effect) == :none
+      assert Map.get(reverted_marker, :original_effect) == nil
+
+      # D-18 invariant: chain skeleton in :eclipse_chain_skeletons is NOT touched
+      # — skeleton still has effect: :gag_once (registration-time effect)
+      [{_, skeleton}] = :ets.lookup(:eclipse_chain_skeletons, {self(), :uat11_imp})
+      assert skeleton.effect == :gag_once
+
+      # Second match: no gag (one-shot consumed)
+      out2 = TriggerDispatcher.process(seg, nil)
+      refute Eclipse.Segment.gagged?(out2)
+    end
+
+    test "UAT-12: D-08 orthogonality via imperative chain-marker path — disable does NOT consume pending one-shot" do
+      # Register length-1 chain with effect: :gag_once (imperative path, as in UAT-11)
+      assert {:ok, :uat12_imp} =
+               Eclipse.Triggers.register_chain(%Eclipse.Chain{
+                 id: :uat12_imp,
+                 owner: self(),
+                 direction: :server,
+                 steps: [%{source: :line, pattern: ~r/^uat12_line$/, modifiers: %{}}],
+                 step_count: 1,
+                 effect: :gag_once,
+                 reset_on_prompt: true,
+                 handler_fn: :on_uat12_imp,
+                 notify: self()
+               })
+
+      # Disable the chain (D-08: enabled and effect are independent axes)
+      assert :ok = Eclipse.Triggers.disable(:uat12_imp)
+
+      [{_, disabled_marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat12_imp})
+      assert Map.get(disabled_marker, :enabled) == false
+      assert Map.get(disabled_marker, :effect) == :gag_once
+
+      seg = Eclipse.Segment.line("uat12_line", "uat12_line")
+
+      # Send matching segment while disabled — gated at apply_trigger per Plan 03
+      out_disabled = TriggerDispatcher.process(seg, nil)
+      refute Eclipse.Segment.gagged?(out_disabled)
+      refute_receive {:trigger_match, :uat12_imp, _, _, _}, 50
+
+      # Chain-marker still has effect: :gag_once (one-shot NOT consumed by disabled dispatch)
+      [{_, after_disabled_match}] =
+        :ets.lookup(:eclipse_triggers_server_line, {self(), :uat12_imp})
+
+      assert Map.get(after_disabled_match, :effect) == :gag_once
+      assert Map.get(after_disabled_match, :enabled) == false
+
+      # Re-enable the chain
+      assert :ok = Eclipse.Triggers.enable(:uat12_imp)
+
+      # First match after re-enable: gag IS applied (one-shot consumed on first enabled match)
+      out_enabled = TriggerDispatcher.process(seg, nil)
+      assert Eclipse.Segment.gagged?(out_enabled)
+      conn_pid = self()
+      assert_receive {:trigger_match, :uat12_imp, _, _, ^conn_pid}, 200
+
+      # Marker reverts after consume: effect: :none, original_effect: nil, enabled: true
+      [{_, final_marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat12_imp})
+      assert Map.get(final_marker, :effect) == :none
+      assert Map.get(final_marker, :original_effect) == nil
+      assert Map.get(final_marker, :enabled) == true
     end
   end
 end

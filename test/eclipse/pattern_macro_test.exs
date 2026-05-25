@@ -1196,4 +1196,293 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.NonFirstStepTimerKey)
     end
   end
+
+  # ==========================================================================
+  # Phase 6.2 — RED test stubs for :enabled spec-opt + :gag_once/:replace_once
+  # compile-time rejection at both surfaces + validate_chain!/2 length-1 extension.
+  #
+  # All describes are skipped until Plans 02-05 land the production code.
+  # Skip pattern: @tag :skip above + @describetag :skip inside.
+  #
+  # Wave 0 compilation note: CompileError tests use Code.eval_string/Code.compile_string
+  # to evaluate quoted module strings at TEST RUNTIME. The strings are just data at
+  # compile time, so NO Map.put/3 workaround is needed for this task's tests.
+  # ==========================================================================
+
+  describe "Phase 6.2 — :enabled spec-opt on oc_match (Req 5)" do
+    test "oc_match {SPEC, enabled: false} — registered trigger/chain has enabled == false (SPEC row 8)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnabledFalseSpec do
+        use Eclipse.Plugin, name: :enabled_false_spec, deps: []
+        oc_match {:line, ~r/^x$/, enabled: false}
+        def on_x(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.EnabledFalseSpec, [])
+
+      try do
+        row =
+          case chain_skeleton(pid, :on_x) do
+            {{^pid, :on_x}, chain} ->
+              chain
+
+            nil ->
+              :ets.tab2list(:eclipse_triggers_server_line)
+              |> Enum.find_value(fn
+                {{^pid, :on_x}, t} -> t
+                _ -> nil
+              end)
+          end
+
+        assert Map.get(row, :enabled) == false
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledFalseSpec)
+      :code.delete(Eclipse.TestPlugin.EnabledFalseSpec)
+    end
+
+    test "oc_match {SPEC, enabled: true} — registered trigger/chain has enabled == true (explicit-true round-trip)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnabledTrueSpec do
+        use Eclipse.Plugin, name: :enabled_true_spec, deps: []
+        oc_match {:line, ~r/^x$/, enabled: true}
+        def on_x(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.EnabledTrueSpec, [])
+
+      try do
+        row =
+          case chain_skeleton(pid, :on_x) do
+            {{^pid, :on_x}, chain} ->
+              chain
+
+            nil ->
+              :ets.tab2list(:eclipse_triggers_server_line)
+              |> Enum.find_value(fn
+                {{^pid, :on_x}, t} -> t
+                _ -> nil
+              end)
+          end
+
+        assert Map.get(row, :enabled, true) == true
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledTrueSpec)
+      :code.delete(Eclipse.TestPlugin.EnabledTrueSpec)
+    end
+
+    test "oc_match {SPEC} (no enabled opt) — registered row has enabled == true (default preserved regression)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnabledDefaultSpec do
+        use Eclipse.Plugin, name: :enabled_default_spec, deps: []
+        oc_match {:line, ~r/^x$/}
+        def on_x(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.EnabledDefaultSpec, [])
+
+      try do
+        row =
+          case chain_skeleton(pid, :on_x) do
+            {{^pid, :on_x}, chain} ->
+              chain
+
+            nil ->
+              :ets.tab2list(:eclipse_triggers_server_line)
+              |> Enum.find_value(fn
+                {{^pid, :on_x}, t} -> t
+                _ -> nil
+              end)
+          end
+
+        assert Map.get(row, :enabled, true) == true
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledDefaultSpec)
+      :code.delete(Eclipse.TestPlugin.EnabledDefaultSpec)
+    end
+
+    test "oc_match {SPEC}, :enabled, false (positional form) raises CompileError (SPEC row 9 — positional NOT supported)" do
+      assert_raise CompileError, ~r/unknown flag|not a valid positional flag|enabled/, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.EnabledPositional do
+          use Eclipse.Plugin, name: :enabled_positional, deps: []
+          oc_match {:line, ~r/^x$/}, :enabled, false
+          def on_x(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledPositional)
+      :code.delete(Eclipse.TestPlugin.EnabledPositional)
+    end
+
+    test "non-root-step enabled: key silently ignored — chain materializes with enabled: true from root (Pitfall 5 + SPEC Constraints)" do
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnabledNonRoot do
+        use Eclipse.Plugin, name: :enabled_non_root, deps: []
+        oc_match {:line, ~r/^a$/}
+        oc_then {:line, ~r/^b$/, enabled: false}
+        def on_ab(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      {:ok, pid} = GenServer.start_link(Eclipse.TestPlugin.EnabledNonRoot, [])
+
+      try do
+        {{^pid, :on_ab}, chain} = chain_skeleton(pid, :on_ab)
+        # Non-root enabled: false silently ignored; chain root defaults to true
+        assert Map.get(chain, :enabled, true) == true
+      after
+        GenServer.stop(pid)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledNonRoot)
+      :code.delete(Eclipse.TestPlugin.EnabledNonRoot)
+    end
+
+    test ":enabled as spec-opt key does NOT raise CompileError for unknown-spec-opt (Req 5 — :enabled in whitelist)" do
+      # Mirrors Phase 6.1 spec-opt whitelist test pattern: compile succeeds when key is allowed.
+      # If :enabled is NOT in @allowed_spec_opt_keys, the compile would raise with
+      # "unknown spec-opt key :enabled". Plan 02 adds it; Plan 03 un-skips this test.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnabledInWhitelist do
+        use Eclipse.Plugin, name: :enabled_in_whitelist, deps: []
+        oc_match {:line, ~r/^a$/, enabled: false}
+        def on_a(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      assert function_exported?(Eclipse.TestPlugin.EnabledInWhitelist, :on_a, 4)
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledInWhitelist)
+      :code.delete(Eclipse.TestPlugin.EnabledInWhitelist)
+    end
+  end
+
+  describe "Phase 6.2 — compile-time rejection of :gag_once / :replace_once positional flag (Req 10)" do
+    test "oc_match SPEC, :gag_once raises CompileError containing 'gag_once' and 'Eclipse.Triggers.gag_once' (SPEC row 15)" do
+      assert_raise CompileError,
+                   ~r/gag_once.*Eclipse\.Triggers\.gag_once|Eclipse\.Triggers\.gag_once.*gag_once/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.GagOncePositional do
+                       use Eclipse.Plugin, name: :gag_once_positional, deps: []
+                       oc_match {:line, ~r/^x$/}, :gag_once
+                       def on_x(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.GagOncePositional)
+      :code.delete(Eclipse.TestPlugin.GagOncePositional)
+    end
+
+    test "oc_match SPEC, :replace_once raises CompileError containing 'replace_once' and 'Eclipse.Triggers.replace_once' (SPEC row 17 positional)" do
+      assert_raise CompileError,
+                   ~r/replace_once.*Eclipse\.Triggers\.replace_once|Eclipse\.Triggers\.replace_once.*replace_once/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.ReplaceOncePositional do
+                       use Eclipse.Plugin, name: :replace_once_positional, deps: []
+                       oc_match {:line, ~r/^x$/}, :replace_once
+                       def on_x(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.ReplaceOncePositional)
+      :code.delete(Eclipse.TestPlugin.ReplaceOncePositional)
+    end
+  end
+
+  describe "Phase 6.2 — compile-time rejection of :gag_once / :replace_once as spec-opt key (Req 10)" do
+    test "oc_match {SPEC, gag_once: true} raises CompileError containing 'gag_once' and 'Eclipse.Triggers.gag_once' (SPEC row 16)" do
+      assert_raise CompileError,
+                   ~r/gag_once.*Eclipse\.Triggers\.gag_once|Eclipse\.Triggers\.gag_once.*gag_once/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.GagOnceSpecOpt do
+                       use Eclipse.Plugin, name: :gag_once_spec_opt, deps: []
+                       oc_match {:line, ~r/^x$/, gag_once: true}
+                       def on_x(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.GagOnceSpecOpt)
+      :code.delete(Eclipse.TestPlugin.GagOnceSpecOpt)
+    end
+
+    test "oc_match {SPEC, replace_once: X} raises CompileError containing 'replace_once' and 'Eclipse.Triggers.replace_once' (SPEC row 17 spec-opt)" do
+      assert_raise CompileError,
+                   ~r/replace_once.*Eclipse\.Triggers\.replace_once|Eclipse\.Triggers\.replace_once.*replace_once/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.ReplaceOnceSpecOpt do
+                       use Eclipse.Plugin, name: :replace_once_spec_opt, deps: []
+                       oc_match {:line, ~r/^x$/, replace_once: "Y"}
+                       def on_x(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
+    after
+      :code.purge(Eclipse.TestPlugin.ReplaceOnceSpecOpt)
+      :code.delete(Eclipse.TestPlugin.ReplaceOnceSpecOpt)
+    end
+  end
+
+  describe "Phase 6.2 — validate_chain!/2 length-1 extension for :gag_once / :replace_once (Req 11)" do
+    # Declarative :gag_once/:replace_once are rejected at the FLAG surface by Req 10
+    # (CompileError for positional flag form). The validate_chain!/2 length-1 extension
+    # is the SECONDARY guard that catches any path that bypasses the flag surface
+    # (e.g. the effect field set on a chain produced via some future code path).
+    #
+    # For Wave 0 RED stubs we assert:
+    # 1) That Req 10's CompileError fires for the positional form (regression anchor).
+    # 2) The same length-1 phrase as existing :gag/:replace is used in any message.
+    # SPEC acceptance row 19 is satisfied by both guards together.
+
+    test "multi-step chain with :gag_once positional flag fails at flag surface with CompileError (SPEC row 19 regression anchor)" do
+      assert_raise CompileError, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.GagOnceMultiStep do
+          use Eclipse.Plugin, name: :gag_once_multi_step, deps: []
+          oc_match {:line, ~r/^a$/}, :gag_once
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.GagOnceMultiStep)
+      :code.delete(Eclipse.TestPlugin.GagOnceMultiStep)
+    end
+
+    test "multi-step chain with :replace_once positional flag fails at flag surface with CompileError (SPEC row 19 replace variant)" do
+      assert_raise CompileError, fn ->
+        Code.eval_string("""
+        defmodule Eclipse.TestPlugin.ReplaceOnceMultiStep do
+          use Eclipse.Plugin, name: :replace_once_multi_step, deps: []
+          oc_match {:line, ~r/^a$/}, :replace_once
+          oc_then {:line, ~r/^b$/}
+          def on_ab(_, _, _, state), do: {:ok, state}
+        end
+        """)
+      end
+    after
+      :code.purge(Eclipse.TestPlugin.ReplaceOnceMultiStep)
+      :code.delete(Eclipse.TestPlugin.ReplaceOnceMultiStep)
+    end
+  end
 end

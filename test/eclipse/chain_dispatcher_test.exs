@@ -2031,6 +2031,421 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
+  # ==========================================================================
+  # Phase 6.2 — RED test stubs for chain-marker enabled bit, dispatch gating,
+  # and chain_runner.apply_chain_effect/3 one-shot revert per D-15.
+  #
+  # All describes are skipped until Plans 02-05 land the production code.
+  # Skip pattern: @tag :skip above + @describetag :skip inside.
+  #
+  # Wave 0 compilation note:
+  # - chain-marker rows are plain maps → map literal syntax `%{enabled: false}`
+  #   compiles fine in Wave 0. No Map.put/3 workaround needed for marker tests.
+  # - Chain STRUCT construction with `%Eclipse.Chain{enabled: false}` DOES need
+  #   the mandatory Map.put/3 workaround (`:enabled` field not yet on the struct).
+  # ==========================================================================
+
+  describe "Phase 6.2 — chain-marker row carries enabled bit (Req 2)" do
+    test "register_chain with enabled: false — chain-marker map contains enabled: false (Req 2 acceptance)" do
+      # Use Map.put/3 workaround: :enabled not yet a field on %Eclipse.Chain{}
+      # credo:disable-for-next-line Credo.Check.Refactor.PipeChainStart
+      chain =
+        Map.put(
+          %Eclipse.Chain{
+            id: :cm01,
+            owner: self(),
+            direction: :server,
+            steps: [
+              %{
+                source: :line,
+                pattern: ~r/^cm01a$/,
+                modifiers: %{},
+                kind: :match,
+                step_name: :match
+              },
+              %{
+                source: :line,
+                pattern: ~r/^cm01b$/,
+                modifiers: %{},
+                kind: :then,
+                step_name: :then_1
+              }
+            ],
+            step_count: 2,
+            effect: :none,
+            reset_on_prompt: false,
+            handler_fn: :on_cm01,
+            notify: self()
+          },
+          :enabled,
+          false
+        )
+
+      {:ok, _} = Eclipse.Triggers.register_chain(chain)
+
+      rows = :ets.tab2list(:eclipse_triggers_server_line)
+
+      marker =
+        Enum.find_value(rows, fn
+          {{_owner, :cm01}, m} when is_map(m) -> m
+          _ -> nil
+        end)
+
+      assert marker != nil
+      assert Map.get(marker, :enabled) == false
+    end
+
+    test "register_chain with default (enabled: true) — chain-marker map contains enabled: true (Req 2 acceptance positive)" do
+      base = %Eclipse.Chain{
+        id: :cm02,
+        owner: self(),
+        direction: :server,
+        steps: [
+          %{source: :line, pattern: ~r/^cm02a$/, modifiers: %{}, kind: :match, step_name: :match},
+          %{source: :line, pattern: ~r/^cm02b$/, modifiers: %{}, kind: :then, step_name: :then_1}
+        ],
+        step_count: 2,
+        effect: :none,
+        reset_on_prompt: false,
+        handler_fn: :on_cm02,
+        notify: self()
+      }
+
+      {:ok, _} = Eclipse.Triggers.register_chain(base)
+
+      rows = :ets.tab2list(:eclipse_triggers_server_line)
+
+      marker =
+        Enum.find_value(rows, fn
+          {{_owner, :cm02}, m} when is_map(m) -> m
+          _ -> nil
+        end)
+
+      # Default enabled: true (Map.get with default handles field absent in Wave 0)
+      assert Map.get(marker, :enabled, true) == true
+    end
+
+    test "length-1 chain-marker map carries original_effect: nil default (D-18 — chain-marker one-shot stash key)" do
+      # Length-1 chain registers as a chain-marker map per Plan 04A
+      base = %Eclipse.Chain{
+        id: :cm03,
+        owner: self(),
+        direction: :server,
+        steps: [
+          %{source: :line, pattern: ~r/^cm03$/, modifiers: %{}, kind: :match, step_name: :match}
+        ],
+        step_count: 1,
+        effect: :none,
+        reset_on_prompt: true,
+        handler_fn: :on_cm03,
+        notify: self()
+      }
+
+      {:ok, _} = Eclipse.Triggers.register_chain(base)
+
+      rows = :ets.tab2list(:eclipse_triggers_server_line)
+
+      marker =
+        Enum.find_value(rows, fn
+          {{_owner, :cm03}, m} when is_map(m) -> m
+          _ -> nil
+        end)
+
+      # original_effect: nil in Wave 0 means either the field is absent (sentinel nil) or nil
+      assert Map.get(marker, :original_effect, nil) == nil
+    end
+  end
+
+  describe "Phase 6.2 — disabled chain gates at apply_trigger (Req 3 chain path)" do
+    test "length-N chain with enabled: false — root-step segment writes NO cursor row (SPEC row 7)" do
+      # Write a disabled chain-marker map directly to the bucket
+      marker = %{
+        __chain__: true,
+        chain_id: :dg01,
+        owner: self(),
+        direction: :server,
+        step_count: 2,
+        source: :line,
+        pattern: ~r/^dg01$/,
+        modifiers: %{},
+        enabled: false,
+        original_effect: nil,
+        effect: :none,
+        notify: self(),
+        handler_fn: :on_dg01,
+        reset_on_prompt: false,
+        cancel_on: [],
+        timeout: nil,
+        idle_timeout: nil
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :dg01}, marker})
+
+      _out = TriggerDispatcher.process(line_seg("dg01"), nil)
+
+      # No cursor row should be written
+      assert :ets.match(:eclipse_chain_cursors, {{self(), self(), :dg01}, :_, :_, :_, :_, :_}) ==
+               []
+    end
+
+    test "length-1 chain with enabled: false — matching segment produces NO notify and NO effect (Pitfall 8)" do
+      marker = %{
+        __chain__: true,
+        chain_id: :dg02,
+        owner: self(),
+        direction: :server,
+        step_count: 1,
+        source: :line,
+        pattern: ~r/^dg02$/,
+        modifiers: %{},
+        enabled: false,
+        original_effect: nil,
+        effect: :gag,
+        notify: self(),
+        handler_fn: :on_dg02,
+        reset_on_prompt: true,
+        cancel_on: [],
+        timeout: nil,
+        idle_timeout: nil
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :dg02}, marker})
+
+      seg = line_seg("dg02")
+      out = TriggerDispatcher.process(seg, nil)
+
+      refute Eclipse.Segment.gagged?(out)
+      refute_receive {:trigger_match, :dg02, _, _, _}, 50
+    end
+
+    test "D-08 — chain disabled MID-FLIGHT: cursor still advances; chain completes (SPEC row 7 in-flight survival)" do
+      # Register a 2-step chain (enabled: true for registration)
+      base_chain = %Eclipse.Chain{
+        id: :dg03,
+        owner: self(),
+        direction: :server,
+        steps: [
+          %{source: :line, pattern: ~r/^dg03a$/, modifiers: %{}, kind: :match, step_name: :match},
+          %{source: :line, pattern: ~r/^dg03b$/, modifiers: %{}, kind: :then, step_name: :then_1}
+        ],
+        step_count: 2,
+        effect: :none,
+        reset_on_prompt: false,
+        handler_fn: :on_dg03,
+        notify: self()
+      }
+
+      {:ok, _} = Eclipse.Triggers.register_chain(base_chain)
+
+      # Send root step — cursor is written
+      conn_pid = self()
+      TriggerDispatcher.process(line_seg("dg03a"), conn_pid)
+
+      assert :ok =
+               wait_until(fn ->
+                 :ets.match(
+                   :eclipse_chain_cursors,
+                   {{conn_pid, conn_pid, :dg03}, :_, :_, :_, :_, :_}
+                 ) != []
+               end)
+
+      # Disable the chain mid-flight via direct chain-marker ETS write
+      [{_, marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :dg03})
+      disabled_marker = Map.put(marker, :enabled, false)
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :dg03}, disabled_marker})
+
+      # Second step should still advance the cursor and complete (in-flight survives)
+      TriggerDispatcher.process(line_seg("dg03b"), conn_pid)
+
+      assert_receive {:trigger_match, :dg03, _, _, ^conn_pid}, 500
+    end
+
+    test "chain re-enabled after disable — next root-step segment writes new cursor (round-trip)" do
+      base_chain = %Eclipse.Chain{
+        id: :dg04,
+        owner: self(),
+        direction: :server,
+        steps: [
+          %{source: :line, pattern: ~r/^dg04a$/, modifiers: %{}, kind: :match, step_name: :match},
+          %{source: :line, pattern: ~r/^dg04b$/, modifiers: %{}, kind: :then, step_name: :then_1}
+        ],
+        step_count: 2,
+        effect: :none,
+        reset_on_prompt: false,
+        handler_fn: :on_dg04,
+        notify: self()
+      }
+
+      {:ok, _} = Eclipse.Triggers.register_chain(base_chain)
+
+      conn_pid = self()
+
+      # Disable then re-enable via API
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :dg04, self(), false})
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :dg04, self(), true})
+
+      # Root step should write cursor after re-enable
+      TriggerDispatcher.process(line_seg("dg04a"), conn_pid)
+
+      assert :ok =
+               wait_until(fn ->
+                 :ets.match(
+                   :eclipse_chain_cursors,
+                   {{conn_pid, conn_pid, :dg04}, :_, :_, :_, :_, :_}
+                 ) != []
+               end)
+    end
+  end
+
+  describe "Phase 6.2 — chain_runner.apply_chain_effect/3 one-shot revert (Req 7 / D-15 — length-1 declarative chains)" do
+    # Note (D-15 + D-18): One-shot revert applies to BOTH %Eclipse.Trigger{} rows
+    # (imperative register/1) AND chain-marker maps where step_count == 1
+    # (declarative oc_match + imperative register_chain for length-1).
+    # The revert helper from D-04 is generalized to accept either struct or marker.
+    # Tests here use chain-marker MAP direct writes (plain maps — no workaround needed).
+
+    test "length-1 chain-marker with :gag_once — matching segment applies :gag AND marker reverts to effect: :none, original_effect: nil" do
+      marker = %{
+        __chain__: true,
+        chain_id: :cr01,
+        owner: self(),
+        direction: :server,
+        step_count: 1,
+        source: :line,
+        pattern: ~r/^cr01$/,
+        modifiers: %{},
+        enabled: true,
+        effect: :gag_once,
+        original_effect: :none,
+        notify: self(),
+        handler_fn: :on_cr01,
+        reset_on_prompt: true,
+        cancel_on: [],
+        timeout: nil,
+        idle_timeout: nil
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :cr01}, marker})
+
+      seg = line_seg("cr01")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert Eclipse.Segment.gagged?(out)
+      conn_pid = self()
+      assert_receive {:trigger_match, :cr01, _, _, ^conn_pid}, 100
+
+      # Chain-marker reverts via :ets.update_element/3 slot-2 swap
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :cr01})
+      assert Map.get(reverted, :effect) == :none
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "length-1 chain-marker with {:replace_once, X} and original_effect: {:replace, fn} — replacement applied, reverts to {:replace, fn}" do
+      replace_fn = fn _ctx, seg -> seg.raw_text <> "_original" end
+
+      marker = %{
+        __chain__: true,
+        chain_id: :cr02,
+        owner: self(),
+        direction: :server,
+        step_count: 1,
+        source: :line,
+        pattern: ~r/^cr02$/,
+        modifiers: %{},
+        enabled: true,
+        effect: {:replace_once, "REPLACED_ONCE"},
+        original_effect: {:replace, replace_fn},
+        notify: self(),
+        handler_fn: :on_cr02,
+        reset_on_prompt: true,
+        cancel_on: [],
+        timeout: nil,
+        idle_timeout: nil
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :cr02}, marker})
+
+      seg = line_seg("cr02")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert out.raw_text == "REPLACED_ONCE"
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :cr02})
+      assert Map.get(reverted, :effect) == {:replace, replace_fn}
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "length-1 chain-marker with {:replace_once, closure} — closure runs, replacement applied, marker reverts" do
+      closure = fn _ctx, seg -> seg.raw_text <> "?" end
+
+      marker = %{
+        __chain__: true,
+        chain_id: :cr03,
+        owner: self(),
+        direction: :server,
+        step_count: 1,
+        source: :line,
+        pattern: ~r/^cr03$/,
+        modifiers: %{},
+        enabled: true,
+        effect: {:replace_once, closure},
+        original_effect: :none,
+        notify: self(),
+        handler_fn: :on_cr03,
+        reset_on_prompt: true,
+        cancel_on: [],
+        timeout: nil,
+        idle_timeout: nil
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :cr03}, marker})
+
+      seg = line_seg("cr03")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert out.raw_text == "cr03?"
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :cr03})
+      assert Map.get(reverted, :effect) == :none
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "post-revert second matching segment passes through with reverted effect (single-segment-window invariant on chain path)" do
+      marker = %{
+        __chain__: true,
+        chain_id: :cr04,
+        owner: self(),
+        direction: :server,
+        step_count: 1,
+        source: :line,
+        pattern: ~r/^cr04$/,
+        modifiers: %{},
+        enabled: true,
+        effect: :gag_once,
+        original_effect: :none,
+        notify: self(),
+        handler_fn: :on_cr04,
+        reset_on_prompt: true,
+        cancel_on: [],
+        timeout: nil,
+        idle_timeout: nil
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :cr04}, marker})
+
+      seg = line_seg("cr04")
+
+      # First pass: one-shot fires
+      out1 = TriggerDispatcher.process(seg, nil)
+      assert Eclipse.Segment.gagged?(out1)
+
+      # Second pass: reverted to :none, not gagged
+      out2 = TriggerDispatcher.process(seg, nil)
+      refute Eclipse.Segment.gagged?(out2)
+      assert out2 == seg
+    end
+  end
+
   describe "Phase 6.1 — BL-03 defensive catch-all (Gap Closure 2026-05-11)" do
     # The chain_runner module's apply_chain_effect_with_notify_flag/3
     # has two %Eclipse.Chain{} clauses. Pre-fix, a malformed input

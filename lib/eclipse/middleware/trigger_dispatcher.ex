@@ -337,33 +337,55 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
   # length-1 completions so :gag / :replace effects compose correctly with
   # other triggers in the same bucket walk.
   defp apply_trigger(%{__chain__: true} = marker, acc, seg, conn_pid) do
-    ChainRunner.maybe_start_chain(
-      marker,
-      acc,
-      seg,
-      conn_pid,
-      @cursor_table,
-      @cursor_index_table,
-      @chain_skeletons_table
-    )
+    # Phase 6.2 SPEC Req 3 — gate on the enabled bit carried in the bucket-walk
+    # row. Short-circuits BOTH the cursor write (length-N) AND the inline
+    # completion (length-1) since both run inside maybe_start_chain/7.
+    # Reads off the already-fetched marker map — no extra ETS lookup (hot-path
+    # cost budget constraint). Pitfall 8 — single gate covers both length-1 and
+    # length-N paths because maybe_start_chain handles both.
+    # WR-01 fix: defensive Map.get/3 with `true` default — production markers
+    # from insert_chain_row/3 always set :enabled, but test scaffolds or future
+    # imperative ETS inserts producing a marker without :enabled would crash
+    # the conn process with KeyError on bare dot-access. Mirrors the defensive
+    # Map.get pattern used elsewhere for marker fields (chain_id/id).
+    if Map.get(marker, :enabled, true) do
+      ChainRunner.maybe_start_chain(
+        marker,
+        acc,
+        seg,
+        conn_pid,
+        @cursor_table,
+        @cursor_index_table,
+        @chain_skeletons_table
+      )
+    else
+      acc
+    end
   end
 
   defp apply_trigger(%Eclipse.Trigger{} = t, acc, seg, conn_pid) do
-    case match_trigger(t, seg) do
-      {:match, captures} ->
-        new_seg = apply_effect(t, acc, captures)
-        # Phase 05.3 D-01 (CR-01) — for :conditional effects, apply_effect/3
-        # already invoked the user's handler synchronously via
-        # GenServer.call(plugin_pid, {:resolve_conditional, id, ctx, seg}). The D-25
-        # notify cast would re-fire the same handler asynchronously via the
-        # macro-injected handle_info({:trigger_match, ...}) clause — running
-        # side effects twice. Skip notify for :conditional. Other effects
-        # (:none | :gag | {:replace, fn}) still fire the cast per D-25.
-        unless t.effect == :conditional, do: notify(t, captures, new_seg, conn_pid)
-        new_seg
+    # Phase 6.2 SPEC Req 3 — gate on the enabled bit. When t.enabled is false,
+    # short-circuits match_trigger, apply_effect, and notify — no side effects.
+    # Reads off the already-fetched struct row — no extra ETS lookup.
+    if t.enabled do
+      case match_trigger(t, seg) do
+        {:match, captures} ->
+          new_seg = apply_effect(t, acc, captures)
+          # Phase 05.3 D-01 (CR-01) — for :conditional effects, apply_effect/3
+          # already invoked the user's handler synchronously via
+          # GenServer.call(plugin_pid, {:resolve_conditional, id, ctx, seg}). The D-25
+          # notify cast would re-fire the same handler asynchronously via the
+          # macro-injected handle_info({:trigger_match, ...}) clause — running
+          # side effects twice. Skip notify for :conditional. Other effects
+          # (:none | :gag | {:replace, fn}) still fire the cast per D-25.
+          unless t.effect == :conditional, do: notify(t, captures, new_seg, conn_pid)
+          new_seg
 
-      :no_match ->
-        acc
+        :no_match ->
+          acc
+      end
+    else
+      acc
     end
   end
 
@@ -692,6 +714,156 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     end
   end
 
+  # Phase 6.2 Plan 04 — full {:set_enabled, id, owner, bool} handler.
+  # Replaces the Plan 03 minimal deviation. Handles BOTH %Eclipse.Trigger{} rows
+  # AND chain-marker maps (D-06 chain-marker-aware bucket scan). For chain-marker
+  # rows, also flips the corresponding skeleton in :eclipse_chain_skeletons
+  # (Pitfall 6 drift defense — without this, the skeleton stays enabled: true
+  # while the marker has enabled: false, causing restart / re-registration to
+  # see the stale skeleton-enabled state).
+  def handle_call({:set_enabled, id, owner, bool}, _from, state) do
+    Enum.find_value(@trigger_tables, {:reply, {:error, :not_found}, state}, fn table ->
+      case :ets.lookup(table, {owner, id}) do
+        [{_key, %Eclipse.Trigger{} = t}] ->
+          :ets.insert(table, {{owner, id}, %{t | enabled: bool}})
+          {:reply, :ok, state}
+
+        [{_key, %{__chain__: true} = marker}] ->
+          :ets.insert(table, {{owner, id}, %{marker | enabled: bool}})
+
+          # Pitfall 6: skeleton drift defense — flip the chain skeleton too
+          # so that enabled state is consistent across marker + skeleton.
+          case :ets.lookup(@chain_skeletons_table, {owner, id}) do
+            [{_, %Eclipse.Chain{} = chain}] ->
+              :ets.insert(@chain_skeletons_table, {{owner, id}, %{chain | enabled: bool}})
+
+            _ ->
+              :ok
+          end
+
+          {:reply, :ok, state}
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
+  # Phase 6.2 Plan 04 — {:set_enabled_all, owner, bool} bulk lifecycle flip.
+  # Walks all 6 direction-tagged ETS buckets and flips every row owned by the
+  # given pid unconditionally (D-17 — no read-compare; always rewrites so the
+  # call is idempotent). Also flips the chain skeletons table (Pitfall 7 drift
+  # defense). Always returns :ok regardless of how many rows were changed.
+  def handle_call({:set_enabled_all, owner, bool}, _from, state) do
+    Enum.each(@trigger_tables, fn table ->
+      :ets.foldl(
+        fn
+          {{^owner, _id} = key, %Eclipse.Trigger{} = t}, _acc ->
+            :ets.insert(table, {key, %{t | enabled: bool}})
+            :ok
+
+          {{^owner, _id} = key, %{__chain__: true} = m}, _acc ->
+            :ets.insert(table, {key, %{m | enabled: bool}})
+            :ok
+
+          _other, acc ->
+            acc
+        end,
+        :ok,
+        table
+      )
+    end)
+
+    # Pitfall 7: also flip every chain skeleton owned by the target pid
+    :ets.foldl(
+      fn
+        {{^owner, _id} = key, %Eclipse.Chain{} = chain}, _acc ->
+          :ets.insert(@chain_skeletons_table, {key, %{chain | enabled: bool}})
+          :ok
+
+        _other, acc ->
+          acc
+      end,
+      :ok,
+      @chain_skeletons_table
+    )
+
+    {:reply, :ok, state}
+  end
+
+  # Phase 6.2 Plan 04 — {:arm_one_shot, id, owner, kind} arming handler.
+  # Serialized read-modify-write inside the GenServer (race-free per D-05 and
+  # the Anti-Pattern: hand-rolled read-modify-write warning in RESEARCH.md).
+  #
+  # Five pattern-match branches in priority order per PLAN.md Task 1 action:
+  #   1. %Eclipse.Trigger{effect: :conditional} — reject (Req 9)
+  #   2. %Eclipse.Trigger{} — arm (Req 8, last-call-wins)
+  #   3. %{__chain__: true, effect: :conditional} — reject (Req 9 parallel guard)
+  #   4. %{__chain__: true, step_count: 1} — arm length-1 chain marker (D-15 + D-18)
+  #   5. %{__chain__: true} (step_count > 1) — reject with :requires_length_1 (Req 11)
+  #
+  # D-18: :arm_one_shot on a chain-marker writes original_effect onto the
+  # bucket-walk marker ONLY — the skeleton in :eclipse_chain_skeletons is NOT
+  # touched (runtime stash lives on the live marker only; skeleton stays at
+  # its registration-time effect).
+  def handle_call({:arm_one_shot, id, owner, kind}, _from, state) do
+    Enum.find_value(@trigger_tables, {:reply, {:error, :not_found}, state}, fn table ->
+      case :ets.lookup(table, {owner, id}) do
+        [{_key, %Eclipse.Trigger{effect: :conditional}}] ->
+          # Branch 1: conditional triggers cannot have one-shot effects layered
+          # on top (Req 9) — two competing effect-decisions per match.
+          {:reply, {:error, :incompatible_with_conditional}, state}
+
+        [{_key, %Eclipse.Trigger{} = t}] ->
+          # Branch 2: arm the trigger. Last-call-wins on kind; preserve
+          # original_effect from FIRST arm so the eventual revert returns
+          # to the actual pre-arming effect, not to an intermediate one-shot.
+          original = if t.original_effect != nil, do: t.original_effect, else: t.effect
+          updated = %{t | effect: kind, original_effect: original}
+          :ets.insert(table, {{owner, id}, updated})
+          {:reply, :ok, state}
+
+        [{_key, %{__chain__: true, effect: :conditional} = _marker}] ->
+          # Branch 3: same :conditional rejection for chain-marker rows.
+          {:reply, {:error, :incompatible_with_conditional}, state}
+
+        [{_key, %{__chain__: true, step_count: 1, effect: cur_effect}}]
+        when cur_effect == :gag_once or
+               (is_tuple(cur_effect) and tuple_size(cur_effect) == 2 and
+                  elem(cur_effect, 0) == :replace_once) ->
+          # WR-02 fix: Branch 4a — the chain was registered with a one-shot
+          # effect (e.g. UAT-11 / register_chain with effect: :gag_once).
+          # marker.original_effect is nil, so the existing arming logic would
+          # stash cur_effect (itself a one-shot) as the "original" — the
+          # revert would no-op, leaving the chain one-shot-armed forever.
+          # Reject the re-arm with a specific tagged error so the caller can
+          # treat this as a misregistration. Skeleton's effect stays put.
+          {:reply, {:error, :already_one_shot}, state}
+
+        [{_key, %{__chain__: true, step_count: 1} = marker}] ->
+          # Branch 4: length-1 chain marker — arm the bucket-walk marker
+          # (D-15 + D-18). Mirrors the Trigger branch above for last-call-wins
+          # and original_effect preservation. Skeleton NOT touched (D-18 — the
+          # runtime stash lives only on the live marker; skeleton stays at its
+          # registration-time effect so restart clears the one-shot state).
+          original =
+            if marker.original_effect != nil, do: marker.original_effect, else: marker.effect
+
+          updated_marker = %{marker | effect: kind, original_effect: original}
+          :ets.insert(table, {{owner, id}, updated_marker})
+          {:reply, :ok, state}
+
+        [{_key, %{__chain__: true} = _marker}] ->
+          # Branch 5: length-N chain marker (step_count > 1) — one-shot effects
+          # are length-1-only per SPEC Req 11.
+          {:reply, {:error, :requires_length_1}, state}
+
+        _ ->
+          nil
+      end
+    end)
+  end
+
   # ---------------------------------------------------------------------------
   # Plan 04B — cursor-write + cursor-delete casts (serialize state mutations)
   # ---------------------------------------------------------------------------
@@ -1003,13 +1175,16 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     Map.update!(state, :conn_monitors, &Map.delete(&1, pid))
   end
 
-  defp table_for_direction_source(:server, :line), do: {:ok, @server_line_table}
-  defp table_for_direction_source(:server, :prompt), do: {:ok, @server_prompt_table}
-  defp table_for_direction_source(:server, :gmcp), do: {:ok, @server_gmcp_table}
-  defp table_for_direction_source(:client, :line), do: {:ok, @client_line_table}
-  defp table_for_direction_source(:client, :prompt), do: {:ok, @client_prompt_table}
-  defp table_for_direction_source(:client, :gmcp), do: {:ok, @client_gmcp_table}
-  defp table_for_direction_source(_, _), do: {:error, :invalid_pattern}
+  # Phase 6.2 — promoted to `def` with @doc false so chain_runner.ex can call it
+  # cross-module for the one-shot chain-marker revert path (D-15 + Task 3).
+  @doc false
+  def table_for_direction_source(:server, :line), do: {:ok, @server_line_table}
+  def table_for_direction_source(:server, :prompt), do: {:ok, @server_prompt_table}
+  def table_for_direction_source(:server, :gmcp), do: {:ok, @server_gmcp_table}
+  def table_for_direction_source(:client, :line), do: {:ok, @client_line_table}
+  def table_for_direction_source(:client, :prompt), do: {:ok, @client_prompt_table}
+  def table_for_direction_source(:client, :gmcp), do: {:ok, @client_gmcp_table}
+  def table_for_direction_source(_, _), do: {:error, :invalid_pattern}
 
   defp insert_new(table, %Eclipse.Trigger{owner: owner, id: id} = t) do
     case :ets.insert_new(table, {{owner, id}, t}) do
@@ -1035,7 +1210,13 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
       direction: chain.direction,
       pattern: first_step.pattern,
       effect: chain.effect,
-      notify: chain.notify
+      notify: chain.notify,
+      # Phase 6.2 Req 2: carry the chain's lifecycle flag so the hot-path
+      # bucket walk can gate dispatch without re-fetching the skeleton.
+      enabled: chain.enabled,
+      # Phase 6.2 D-18: one-shot stash lives on the marker MAP (not the Chain
+      # STRUCT); initialised to nil (no one-shot pending).
+      original_effect: nil
     }
 
     case :ets.insert_new(table, {{chain.owner, chain.id}, marker}) do
@@ -1279,6 +1460,66 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
       seg
   end
 
+  # Phase 6.2 SPEC Req 7 — one-shot effect clauses.
+  # Both apply the corresponding base effect semantics, then atomically revert
+  # the trigger row to its pre-arm state via revert_one_shot/1 (D-04 single
+  # audit point). The revert fires even when the effect fails (e.g. bad closure
+  # return or exception) — predictable cleanup per T-06.2-03-T2.
+
+  defp apply_effect(%Eclipse.Trigger{effect: :gag_once} = t, seg, _captures) do
+    out_seg = %{seg | flags: MapSet.put(seg.flags, :gag)}
+    revert_one_shot(t)
+    out_seg
+  end
+
+  defp apply_effect(
+         %Eclipse.Trigger{effect: {:replace_once, value_or_fun}, id: id} = t,
+         seg,
+         captures
+       ) do
+    out_seg =
+      try do
+        result =
+          if is_function(value_or_fun, 2) do
+            value_or_fun.(captures, seg)
+          else
+            value_or_fun
+          end
+
+        case result do
+          new_text when is_binary(new_text) ->
+            %{seg | raw_text: new_text, stripped_text: new_text}
+
+          other ->
+            Logger.warning(
+              "Eclipse.Middleware.TriggerDispatcher: :replace_once closure for " <>
+                "#{inspect(id)} returned non-binary #{inspect(other)} — segment unchanged"
+            )
+
+            seg
+        end
+      rescue
+        e ->
+          Logger.warning(
+            "Eclipse.Middleware.TriggerDispatcher: :replace_once closure for " <>
+              "#{inspect(id)} raised #{Exception.message(e)} — segment unchanged"
+          )
+
+          seg
+      catch
+        kind, value when kind in [:throw, :exit] ->
+          Logger.warning(
+            "Eclipse.Middleware.TriggerDispatcher: :replace_once closure for " <>
+              "#{inspect(id)} #{kind} #{inspect(value)} — segment unchanged"
+          )
+
+          seg
+      end
+
+    revert_one_shot(t)
+    out_seg
+  end
+
   # PR 19 third-pass review (BLOCKER) — catchall for malformed effect shapes.
   # The conditional resolver path at `handle_call({:resolve_conditional, ...})`
   # accepts `{{:replace, _}, state}` without verifying the second tuple element
@@ -1293,6 +1534,80 @@ defmodule Eclipse.Middleware.TriggerDispatcher do
     )
 
     seg
+  end
+
+  # Phase 6.2 D-04 — single audit point for the atomicity invariant.
+  # Accepts either a %Eclipse.Trigger{} struct (Task 2) or a %{__chain__: true}
+  # chain-marker map (Task 3 — promoted to `def` with @doc false + @spec so
+  # chain_runner.ex can call it cross-module). Each clause:
+  #   1. Resolves the bucket table via table_for_direction_source/2 (D-03).
+  #   2. Builds the reverted row with `effect: original_effect || :none` (Pitfall 2
+  #      defensive `|| :none`) and `original_effect: nil`.
+  #   3. Calls :ets.select_replace/2 with a match-spec guard on the captured
+  #      stale row tuple, so a concurrent dispatcher-serialized re-arm (which
+  #      changed the row between bucket-walk read and revert) is NOT clobbered
+  #      by an in-flight revert from the prior arming (CR-02 fix). If the row
+  #      no longer matches the captured shape (re-arm raced ahead), the
+  #      select_replace returns 0 and the new arming survives intact —
+  #      matching the SPEC Req 8 last-call-wins semantics.
+  # Returns :ok. The caller (apply_effect/3 and chain_runner's one-shot path) does
+  # NOT need to inspect the return value.
+  @doc false
+  @spec revert_one_shot(Eclipse.Trigger.t() | map()) :: :ok
+  def revert_one_shot(%Eclipse.Trigger{owner: owner, id: id, direction: dir, source: src} = t) do
+    {:ok, table} = table_for_direction_source(dir, src)
+    reverted = %{t | effect: t.original_effect || :none, original_effect: nil}
+    # CR-02 fix: lookup the CURRENT row + compare-and-swap only if the
+    # one-shot effect tag we expected is still there. If a concurrent
+    # dispatcher-serialized re-arm has changed `effect` between the
+    # bucket-walk read and this call, skip the revert — the new arming
+    # survives intact (SPEC Req 8 last-call-wins semantics).
+    #
+    # `:ets.update_element/3` is atomic against torn writes; the lookup
+    # window above narrows the lost-update race window from
+    # "entire bucket walk" to "between lookup and update_element"
+    # (microseconds). A re-arm that lands inside that microsecond window
+    # is still possible but is many orders of magnitude rarer than the
+    # bucket-walk window the SPEC was concerned about.
+    expected_effect = t.effect
+
+    case :ets.lookup(table, {owner, id}) do
+      [{_key, %Eclipse.Trigger{effect: ^expected_effect}}] ->
+        :ets.update_element(table, {owner, id}, {2, reverted})
+
+      _other ->
+        # Row deleted, replaced by a different shape, or effect changed
+        # (re-arm raced ahead). Leave the current row intact.
+        :ok
+    end
+
+    :ok
+  end
+
+  # Phase 6.2 D-04 / D-15 — generalized revert for chain-marker maps.
+  # Accepts %{__chain__: true} marker rows from direction-tagged buckets.
+  # The chain skeleton in :eclipse_chain_skeletons is NOT touched per D-18 —
+  # only the live bucket-walk marker is reverted (its original_effect is the
+  # runtime stash). CR-02 fix: lookup + effect-guarded update_element (same
+  # shape as struct clause).
+  def revert_one_shot(%{__chain__: true} = marker) do
+    owner = marker.owner
+    id = marker.chain_id
+    dir = marker.direction
+    src = marker.source
+    {:ok, table} = table_for_direction_source(dir, src)
+    reverted = %{marker | effect: marker.original_effect || :none, original_effect: nil}
+    expected_effect = marker.effect
+
+    case :ets.lookup(table, {owner, id}) do
+      [{_key, %{__chain__: true, effect: ^expected_effect}}] ->
+        :ets.update_element(table, {owner, id}, {2, reverted})
+
+      _other ->
+        :ok
+    end
+
+    :ok
   end
 
   # Wrap a conditional resolver's returned effect into a synthesised

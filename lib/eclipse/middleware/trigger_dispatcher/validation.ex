@@ -77,6 +77,21 @@ defmodule Eclipse.Middleware.TriggerDispatcher.Validation do
   def validate_chain_effect(%Eclipse.Chain{effect: {:replace, fun}}) when is_function(fun, 2),
     do: {:error, :effect_requires_length_1}
 
+  # Phase 6.2 Req 11 — :gag_once and {:replace_once, _} are length-1 only.
+  # Mirrors the :gag / {:replace, _} clause pairs above. The runtime
+  # :arm_one_shot handler enforces the same rule for direct mutations (D-15);
+  # this validation gate blocks imperative register_chain/1 callers from
+  # bypassing the rule.
+  def validate_chain_effect(%Eclipse.Chain{effect: :gag_once, step_count: 1}), do: :ok
+
+  def validate_chain_effect(%Eclipse.Chain{effect: :gag_once}),
+    do: {:error, :effect_requires_length_1}
+
+  def validate_chain_effect(%Eclipse.Chain{effect: {:replace_once, _}, step_count: 1}), do: :ok
+
+  def validate_chain_effect(%Eclipse.Chain{effect: {:replace_once, _}}),
+    do: {:error, :effect_requires_length_1}
+
   def validate_chain_effect(_), do: {:error, :invalid_effect}
 
   # HI-02 — chain skeletons live in the chain-skeletons ETS table, not GS

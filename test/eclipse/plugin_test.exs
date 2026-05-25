@@ -675,4 +675,123 @@ defmodule Eclipse.PluginTest do
       end
     end
   end
+
+  # ==========================================================================
+  # Phase 6.2 — RED test stubs for runtime behaviors of compile-time accepted forms.
+  # Skipped until Plans 02-05 land the production code.
+  # Skip pattern: @tag :skip above + @describetag :skip inside.
+  #
+  # Wave 0 compilation note: Code.compile_string/Code.eval_string strings are
+  # evaluated lazily (only when the test runs). Since the describes are skipped,
+  # the strings are never evaluated in Wave 0. NO Map.put/3 workaround needed.
+  # ==========================================================================
+
+  describe "Phase 6.2 — runtime behaviors of compile-time accepted forms (smoke)" do
+    alias Eclipse.Middleware.TriggerDispatcher
+
+    # Inline table wait (mirrors triggers_test.exs + trigger_dispatcher_test.exs pattern)
+    defp phase62_ensure_tables_ready do
+      Enum.reduce_while(1..50, :timeout, fn _, _ ->
+        if :ets.whereis(:eclipse_triggers_server_line) != :undefined and
+             :ets.whereis(:eclipse_triggers_server_prompt) != :undefined and
+             :ets.whereis(:eclipse_triggers_server_gmcp) != :undefined and
+             :ets.whereis(:eclipse_chain_cursors) != :undefined do
+          {:halt, :ok}
+        else
+          Process.sleep(10)
+          {:cont, :timeout}
+        end
+      end)
+    end
+
+    setup do
+      :ok = phase62_ensure_tables_ready()
+
+      Enum.each(
+        [
+          :eclipse_triggers_server_line,
+          :eclipse_triggers_server_prompt,
+          :eclipse_triggers_server_gmcp,
+          :eclipse_triggers_client_line,
+          :eclipse_triggers_client_prompt,
+          :eclipse_triggers_client_gmcp,
+          :eclipse_chain_cursors,
+          :eclipse_chain_cursor_index,
+          :eclipse_chain_skeletons
+        ],
+        fn name ->
+          case :ets.whereis(name) do
+            :undefined -> :ok
+            _ -> :ets.delete_all_objects(name)
+          end
+        end
+      )
+
+      :sys.replace_state(Eclipse.Middleware.TriggerDispatcher, fn s ->
+        Map.merge(s, %{monitors: %{}, owners_index: %{}, conn_monitors: %{}})
+      end)
+
+      :ok
+    end
+
+    test "plugin with oc_match {SPEC, enabled: false} born-disabled; Eclipse.Triggers.enable(id) flips it; matching segment notifies (SPEC row 8 end-to-end smoke)" do
+      alias Eclipse.TestPlugin.EnabledFalseSmoke
+
+      # Test plugin defined inline for isolation.
+      # Chains are registered from the TEST process (not a GenServer) so that
+      # notify = self() = test process, enabling assert_receive to work.
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnabledFalseSmoke do
+        use Eclipse.Plugin, name: :enabled_false_smoke, deps: []
+        oc_match {:line, ~r/^smoke_en$/, enabled: false}
+        def on_smoke_en(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      # Register chains from test process so notify = self() = test pid.
+      EnabledFalseSmoke.__eclipse_register_chains__()
+      owner = self()
+
+      # At startup, trigger is disabled — no notify on matching segment
+      seg = Eclipse.Segment.line("smoke_en", "smoke_en")
+      TriggerDispatcher.process(seg, nil)
+      refute_receive {:trigger_match, :on_smoke_en, _, _, _}, 50
+
+      # After enable, matching segment notifies. owner = self() (test process).
+      assert :ok = Eclipse.Triggers.enable(:on_smoke_en, owner)
+      TriggerDispatcher.process(seg, nil)
+      conn_pid = self()
+      assert_receive {:trigger_match, :on_smoke_en, _, ^seg, ^conn_pid}, 200
+    after
+      :code.purge(Eclipse.TestPlugin.EnabledFalseSmoke)
+      :code.delete(Eclipse.TestPlugin.EnabledFalseSmoke)
+    end
+
+    test "plugin with oc_match {SPEC, enabled: false}; Eclipse.Triggers.enable_all(pid) flips it (Req 4 + Req 5 interaction)" do
+      alias Eclipse.TestPlugin.EnableAllSmoke
+
+      Code.eval_string("""
+      defmodule Eclipse.TestPlugin.EnableAllSmoke do
+        use Eclipse.Plugin, name: :enable_all_smoke, deps: []
+        oc_match {:line, ~r/^smoke_ea$/, enabled: false}
+        def on_smoke_ea(_, _, _, state), do: {:ok, state}
+      end
+      """)
+
+      # Register chains from test process so notify = self() = test pid.
+      EnableAllSmoke.__eclipse_register_chains__()
+      owner = self()
+
+      # enable_all with explicit owner pid
+      assert :ok = Eclipse.Triggers.enable_all(owner)
+
+      seg = Eclipse.Segment.line("smoke_ea", "smoke_ea")
+      TriggerDispatcher.process(seg, nil)
+      conn_pid = self()
+      assert_receive {:trigger_match, :on_smoke_ea, _, ^seg, ^conn_pid}, 200
+    after
+      :code.purge(Eclipse.TestPlugin.EnableAllSmoke)
+      :code.delete(Eclipse.TestPlugin.EnableAllSmoke)
+    end
+  end
 end

@@ -2,6 +2,9 @@ defmodule Eclipse.Chain do
   @moduledoc """
   Chain skeleton record (Phase 06 — D-01).
 
+  Phase 6.2 — chain enabled field added per SPEC Req 1. Default true
+  preserves pre-6.2 semantics (every chain dispatched).
+
   The compile-time `__before_compile__` pass in `Eclipse.Plugin` (Plan 05)
   materializes one `%Eclipse.Chain{}` per `match`-rooted decorator group
   and registers it via `Eclipse.Triggers.register_chain/1` (Plan 04).
@@ -80,6 +83,12 @@ defmodule Eclipse.Chain do
                           including all `:gmcp`-rooted chains by default). `:infinity`
                           normalized to `nil`. Length-N only. Runtime arming lands
                           in Plan 05.
+    * `:enabled`        — boolean lifecycle flag (Phase 6.2 SPEC Req 1). Default `true`.
+                          When `false`, the hot-path bucket walk skips this chain's
+                          marker row — no cursor started, no effect applied. Flipped via
+                          `Eclipse.Triggers.enable/1,2` and `disable/1,2`. NOT in
+                          `@enforce_keys`. NOT `original_effect` — that field lives on
+                          `%Eclipse.Trigger{}` only (SPEC Req 6 / D-18).
   """
 
   @type step :: %{
@@ -107,7 +116,9 @@ defmodule Eclipse.Chain do
           # as. timer fields are nullable (nil == "disabled / not armed").
           cancel_on: [step()],
           timeout: pos_integer() | nil,
-          idle_timeout: pos_integer() | nil
+          idle_timeout: pos_integer() | nil,
+          # Phase 6.2 — lifecycle flag (SPEC Req 1). NOT in @enforce_keys.
+          enabled: boolean()
         }
 
   @enforce_keys [
@@ -137,6 +148,8 @@ defmodule Eclipse.Chain do
     :notify,
     cancel_on: [],
     timeout: nil,
-    idle_timeout: nil
+    idle_timeout: nil,
+    # Phase 6.2 — lifecycle flag (SPEC Req 1; D-18: NOT original_effect)
+    enabled: true
   ]
 end

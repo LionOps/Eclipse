@@ -614,4 +614,629 @@ defmodule Eclipse.TriggerDispatcherTest do
       end
     end
   end
+
+  # ==========================================================================
+  # Phase 6.2 — RED test stubs for dispatcher hot-path gate, apply_effect/3
+  # one-shot clauses with revert, and new GenServer messages.
+  #
+  # All describes are skipped until Plans 02-05 land the production code.
+  # Skip pattern: @tag :skip above + @describetag :skip inside.
+  #
+  # IN-04 NOTE: the historical Wave 0 compilation constraint comment said
+  # `:original_effect` and `:enabled` were not yet fields on %Eclipse.Trigger{}.
+  # Those fields ARE now part of the struct (Plan 02). Tests below use
+  # literal struct syntax directly; the Map.put workarounds have been
+  # removed along with their credo suppressors.
+  # Chain-marker maps are plain maps — no workaround needed for those.
+  # ==========================================================================
+
+  describe "Phase 6.2 — apply_trigger/4 enabled hot-path gate (Req 3)" do
+    test "disabled Trigger receives matching segment — no {:trigger_match, ...} fired; acc unchanged (SPEC row 6)" do
+      # Pre-arm: set enabled: false via direct ETS write
+      t_disabled =
+        %T{
+          id: :gate01,
+          source: :line,
+          pattern: ~r/^gate01$/,
+          owner: self(),
+          notify: self(),
+          enabled: false
+        }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :gate01}, t_disabled})
+
+      seg = line_seg("gate01")
+      out = TriggerDispatcher.process(seg, nil)
+
+      # No notification fired and segment passes through unchanged
+      refute_receive {:trigger_match, :gate01, _, _, _}, 50
+      assert out == seg
+    end
+
+    test "enabled Trigger (default) receives matching segment — {:trigger_match, ...} fired (positive regression)" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :gate02,
+          source: :line,
+          pattern: ~r/^gate02$/,
+          notify: self(),
+          owner: self()
+        })
+
+      seg = line_seg("gate02")
+      _out = TriggerDispatcher.process(seg, nil)
+
+      conn_pid = self()
+      assert_receive {:trigger_match, :gate02, [], ^seg, ^conn_pid}, 100
+    end
+
+    test "Trigger toggled disabled → enabled → disabled via direct ETS write respects current enabled state" do
+      t = %T{id: :gate03, source: :line, pattern: ~r/^gate03$/, owner: self(), notify: self()}
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :gate03}, t})
+
+      # Phase 1: enabled (default) — notification fires
+      seg = line_seg("gate03")
+      TriggerDispatcher.process(seg, nil)
+      conn_pid = self()
+      assert_receive {:trigger_match, :gate03, [], ^seg, ^conn_pid}, 100
+
+      # Phase 2: disable via direct ETS write — no notification
+      t_disabled = %{t | enabled: false}
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :gate03}, t_disabled})
+      TriggerDispatcher.process(seg, nil)
+      refute_receive {:trigger_match, :gate03, _, _, _}, 50
+
+      # Phase 3: re-enable via direct ETS write — notification fires again
+      t_enabled = %{t | enabled: true}
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :gate03}, t_enabled})
+      TriggerDispatcher.process(seg, nil)
+      assert_receive {:trigger_match, :gate03, [], ^seg, ^conn_pid}, 100
+    end
+  end
+
+  describe "Phase 6.2 — apply_effect/3 :gag_once and {:replace_once, _} clauses with revert (Req 7)" do
+    test ":gag_once — apply produces :gag flag AND ETS reverts to effect: :none, original_effect: nil (SPEC row 11)" do
+      # Pre-arm row: trigger with effect: :gag_once, original_effect: :none
+      t_armed = %Eclipse.Trigger{
+        id: :ao01,
+        source: :line,
+        pattern: ~r/^ao01$/,
+        owner: self(),
+        notify: self(),
+        effect: :gag_once,
+        original_effect: :none
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao01}, t_armed})
+
+      seg = line_seg("ao01")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert Eclipse.Segment.gagged?(out)
+      conn_pid = self()
+      assert_receive {:trigger_match, :ao01, [], _, ^conn_pid}, 100
+
+      # ETS reverts atomically
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ao01})
+      assert reverted.effect == :none
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "{:replace_once, literal} — replacement applied AND ETS reverts to effect: :none, original_effect: nil (SPEC row 12 literal)" do
+      t_armed = %T{
+        id: :ao02,
+        source: :line,
+        pattern: ~r/^ao02$/,
+        owner: self(),
+        notify: self(),
+        effect: {:replace_once, "REPLACED"},
+        original_effect: :none
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao02}, t_armed})
+
+      seg = line_seg("ao02")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert out.raw_text == "REPLACED"
+      assert out.stripped_text == "REPLACED"
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ao02})
+      assert reverted.effect == :none
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "{:replace_once, closure} — closure runs, replacement applied, ETS reverts (SPEC row 12 closure)" do
+      closure = fn _captures, seg -> seg.raw_text <> "!" end
+
+      t_armed = %T{
+        id: :ao03,
+        source: :line,
+        pattern: ~r/^ao03$/,
+        owner: self(),
+        notify: self(),
+        effect: {:replace_once, closure},
+        original_effect: :none
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao03}, t_armed})
+
+      seg = line_seg("ao03")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert out.raw_text == "ao03!"
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ao03})
+      assert reverted.effect == :none
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "gag_once with original_effect: {:replace, fn} — ETS reverts to {:replace, fn}, original_effect: nil (SPEC row 13 stash-from-non-none)" do
+      replace_fn = fn _captures, seg -> seg.raw_text end
+
+      t_armed = %T{
+        id: :ao04,
+        source: :line,
+        pattern: ~r/^ao04$/,
+        owner: self(),
+        notify: self(),
+        effect: :gag_once,
+        original_effect: {:replace, replace_fn}
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao04}, t_armed})
+
+      seg = line_seg("ao04")
+      out = TriggerDispatcher.process(seg, nil)
+
+      assert Eclipse.Segment.gagged?(out)
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ao04})
+      assert reverted.effect == {:replace, replace_fn}
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    test "{:replace_once, raising_closure} — Logger.warning fired, seg unchanged, ETS reverts" do
+      bad_closure = fn _captures, _seg -> raise "intentional error" end
+
+      t_armed = %T{
+        id: :ao05,
+        source: :line,
+        pattern: ~r/^ao05$/,
+        owner: self(),
+        notify: nil,
+        effect: {:replace_once, bad_closure},
+        original_effect: :none
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao05}, t_armed})
+
+      seg = line_seg("ao05")
+
+      log =
+        capture_log(fn ->
+          out = TriggerDispatcher.process(seg, nil)
+          assert out == seg
+        end)
+
+      assert log =~ "replace"
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ao05})
+      assert reverted.effect == :none
+    end
+
+    test "{:replace_once, non_binary_closure} — Logger.warning fired, seg unchanged, ETS reverts" do
+      non_binary_closure = fn _captures, _seg -> :not_a_string end
+
+      t_armed = %T{
+        id: :ao06,
+        source: :line,
+        pattern: ~r/^ao06$/,
+        owner: self(),
+        notify: nil,
+        effect: {:replace_once, non_binary_closure},
+        original_effect: :none
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao06}, t_armed})
+
+      seg = line_seg("ao06")
+
+      log =
+        capture_log(fn ->
+          out = TriggerDispatcher.process(seg, nil)
+          assert out == seg
+        end)
+
+      assert log =~ "replace"
+
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :ao06})
+      assert reverted.effect == :none
+    end
+
+    test "second matching segment AFTER revert sees reverted effect (single-segment-window invariant — Req 7)" do
+      t_armed = %T{
+        id: :ao07,
+        source: :line,
+        pattern: ~r/^ao07$/,
+        owner: self(),
+        notify: self(),
+        effect: :gag_once,
+        original_effect: :none
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{self(), :ao07}, t_armed})
+
+      seg = line_seg("ao07")
+
+      # First pass: one-shot fires, gag applied
+      out1 = TriggerDispatcher.process(seg, nil)
+      assert Eclipse.Segment.gagged?(out1)
+
+      # Second pass: reverted to :none, segment passes through unchanged
+      out2 = TriggerDispatcher.process(seg, nil)
+      refute Eclipse.Segment.gagged?(out2)
+      assert out2 == seg
+    end
+  end
+
+  describe "Phase 6.2 — dispatcher GenServer messages: :set_enabled, :set_enabled_all, :arm_one_shot (Reqs 3, 4, 8, 9)" do
+    test "{:set_enabled, id, owner, false} returns :ok and ETS row is flipped (D-05)" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :se01,
+          source: :line,
+          pattern: ~r/^se01$/,
+          owner: self()
+        })
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :se01, self(), false})
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :se01})
+      assert Map.get(row, :enabled) == false
+    end
+
+    test "{:set_enabled, id, owner, true} on different-owner row returns {:error, :not_found} (cross-owner key miss)" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :se02,
+          source: :line,
+          pattern: ~r/^se02$/,
+          owner: self()
+        })
+
+      wrong_owner = spawn(fn -> receive do: (:die -> :ok) end)
+
+      assert {:error, :not_found} =
+               GenServer.call(TriggerDispatcher, {:set_enabled, :se02, wrong_owner, false})
+
+      Process.exit(wrong_owner, :kill)
+    end
+
+    test "{:set_enabled, id, owner, _} on chain-marker row (length-N) flips chain-marker enabled (D-06 both shapes)" do
+      {:ok, _} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :se03,
+          owner: self(),
+          direction: :server,
+          steps: [
+            %{source: :line, pattern: ~r/^se03a$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^se03b$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :none,
+          reset_on_prompt: false,
+          handler_fn: :on_se03
+        })
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :se03, self(), false})
+      [{_, marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :se03})
+      assert Map.get(marker, :enabled) == false
+    end
+
+    test "{:set_enabled} ALSO flips matching skeleton row in :eclipse_chain_skeletons (Pitfall 6 drift defense)" do
+      {:ok, _} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :se04,
+          owner: self(),
+          direction: :server,
+          steps: [
+            %{source: :line, pattern: ~r/^se04a$/, modifiers: %{}},
+            %{source: :line, pattern: ~r/^se04b$/, modifiers: %{}}
+          ],
+          step_count: 2,
+          effect: :none,
+          reset_on_prompt: false,
+          handler_fn: :on_se04
+        })
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :se04, self(), false})
+      [{_, skeleton}] = :ets.lookup(:eclipse_chain_skeletons, {self(), :se04})
+      assert Map.get(skeleton, :enabled, :not_present) == false
+    end
+
+    test "{:set_enabled_all, owner, false} rewrites all owner rows across buckets; idempotent (D-17 + Pitfall 7)" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :sea01,
+          source: :line,
+          pattern: ~r/^sea01$/,
+          owner: self()
+        })
+
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :sea02,
+          source: :prompt,
+          pattern: ~r/^sea02$/,
+          owner: self()
+        })
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled_all, self(), false})
+      [{_, r1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :sea01})
+      [{_, r2}] = :ets.lookup(:eclipse_triggers_server_prompt, {self(), :sea02})
+      assert Map.get(r1, :enabled) == false
+      assert Map.get(r2, :enabled) == false
+
+      # Idempotent second call
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled_all, self(), false})
+    end
+
+    test "{:arm_one_shot, id, owner, :gag_once} on Trigger with effect: :none → row updated (D-05 arming)" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :aos01,
+          source: :line,
+          pattern: ~r/^aos01$/,
+          owner: self()
+        })
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:arm_one_shot, :aos01, self(), :gag_once})
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :aos01})
+      assert row.effect == :gag_once
+      assert row.original_effect == :none
+    end
+
+    test "{:arm_one_shot} repeated before match — last kind wins; original_effect preserved from FIRST arm (Req 8 last-call-wins)" do
+      replace_fn = fn _captures, seg -> seg.raw_text end
+
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :aos02,
+          source: :line,
+          pattern: ~r/^aos02$/,
+          owner: self(),
+          effect: {:replace, replace_fn}
+        })
+
+      # First arm: :gag_once — original_effect stashed as {:replace, fn}
+      assert :ok = GenServer.call(TriggerDispatcher, {:arm_one_shot, :aos02, self(), :gag_once})
+      [{_, row1}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :aos02})
+      assert row1.original_effect == {:replace, replace_fn}
+
+      # Second arm: replace_once — kind changes, original_effect stays as {:replace, fn}
+      assert :ok =
+               GenServer.call(
+                 TriggerDispatcher,
+                 {:arm_one_shot, :aos02, self(), {:replace_once, "X"}}
+               )
+
+      [{_, row2}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :aos02})
+      assert row2.effect == {:replace_once, "X"}
+      assert row2.original_effect == {:replace, replace_fn}
+    end
+
+    test "{:arm_one_shot} on :conditional trigger returns {:error, :incompatible_with_conditional}; row unchanged (Req 9 + Pitfall 5)" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :aos03,
+          source: :line,
+          pattern: ~r/^aos03$/,
+          owner: self(),
+          effect: :conditional,
+          notify: self()
+        })
+
+      assert {:error, :incompatible_with_conditional} =
+               GenServer.call(TriggerDispatcher, {:arm_one_shot, :aos03, self(), :gag_once})
+
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :aos03})
+      assert row.effect == :conditional
+      assert Map.get(row, :original_effect) == nil
+    end
+
+    test "{:arm_one_shot} when row is missing returns {:error, :not_found}" do
+      assert {:error, :not_found} =
+               GenServer.call(
+                 TriggerDispatcher,
+                 {:arm_one_shot, :nonexistent_arm, self(), :gag_once}
+               )
+    end
+
+    test "D-08 orthogonality — :set_enabled false does NOT consume pending one-shot; re-enable + match consumes it" do
+      {:ok, _} =
+        Eclipse.Triggers.register(%T{
+          id: :aos04,
+          source: :line,
+          pattern: ~r/^aos04$/,
+          owner: self(),
+          notify: self()
+        })
+
+      # Arm one-shot
+      assert :ok = GenServer.call(TriggerDispatcher, {:arm_one_shot, :aos04, self(), :gag_once})
+
+      # Disable — one-shot token must survive
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :aos04, self(), false})
+      [{_, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :aos04})
+      assert row.effect == :gag_once
+      assert row.original_effect == :none
+
+      # Re-enable — token still present
+      assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled, :aos04, self(), true})
+
+      # Matching segment consumes the one-shot
+      seg = line_seg("aos04")
+      out = TriggerDispatcher.process(seg, nil)
+      assert Eclipse.Segment.gagged?(out)
+
+      # After match: row reverted
+      [{_, reverted}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :aos04})
+      assert reverted.effect == :none
+      assert Map.get(reverted, :original_effect) == nil
+    end
+
+    # Phase 6.2 D-15 + D-18 — chain-marker arming tests
+    # These tests write chain-marker maps directly to a bucket via :ets.insert/2
+    # (bypassing register_chain/1) to isolate the :arm_one_shot handler behavior.
+
+    test ":arm_one_shot on length-1 chain-marker with effect: :none → :ok; marker has effect: :gag_once, original_effect: :none (D-15 + D-18)" do
+      owner = self()
+
+      marker = %{
+        __chain__: true,
+        chain_id: :cm_arm01,
+        step_count: 1,
+        owner: owner,
+        direction: :server,
+        source: :line,
+        pattern: ~r/^cm_arm01$/,
+        effect: :none,
+        enabled: true,
+        original_effect: nil,
+        notify: owner
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{owner, :cm_arm01}, marker})
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:arm_one_shot, :cm_arm01, owner, :gag_once})
+
+      [{_, updated}] = :ets.lookup(:eclipse_triggers_server_line, {owner, :cm_arm01})
+      assert Map.get(updated, :effect) == :gag_once
+      assert Map.get(updated, :original_effect) == :none
+
+      # D-18: skeleton NOT touched (no skeleton was registered, confirming no
+      # side-effect write to :eclipse_chain_skeletons)
+      assert :ets.lookup(:eclipse_chain_skeletons, {owner, :cm_arm01}) == []
+    end
+
+    test ":arm_one_shot on length-1 marker with replace effect → {:replace_once, X}; original preserved (D-15 + D-18)" do
+      owner = self()
+      replace_fn = fn _captures, seg -> seg.raw_text end
+
+      marker = %{
+        __chain__: true,
+        chain_id: :cm_arm02,
+        step_count: 1,
+        owner: owner,
+        direction: :server,
+        source: :line,
+        pattern: ~r/^cm_arm02$/,
+        effect: {:replace, replace_fn},
+        enabled: true,
+        original_effect: nil,
+        notify: owner
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{owner, :cm_arm02}, marker})
+
+      assert :ok =
+               GenServer.call(
+                 TriggerDispatcher,
+                 {:arm_one_shot, :cm_arm02, owner, {:replace_once, "X"}}
+               )
+
+      [{_, updated}] = :ets.lookup(:eclipse_triggers_server_line, {owner, :cm_arm02})
+      assert Map.get(updated, :effect) == {:replace_once, "X"}
+      assert Map.get(updated, :original_effect) == {:replace, replace_fn}
+    end
+
+    test ":arm_one_shot on length-N chain-marker (step_count: 2) → {:error, :requires_length_1}; ETS unchanged (Req 11)" do
+      owner = self()
+
+      marker = %{
+        __chain__: true,
+        chain_id: :cm_arm03,
+        step_count: 2,
+        owner: owner,
+        direction: :server,
+        source: :line,
+        pattern: ~r/^cm_arm03$/,
+        effect: :none,
+        enabled: true,
+        original_effect: nil,
+        notify: owner
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{owner, :cm_arm03}, marker})
+
+      assert {:error, :requires_length_1} =
+               GenServer.call(TriggerDispatcher, {:arm_one_shot, :cm_arm03, owner, :gag_once})
+
+      # ETS row must be unchanged
+      [{_, still}] = :ets.lookup(:eclipse_triggers_server_line, {owner, :cm_arm03})
+      assert Map.get(still, :effect) == :none
+      assert Map.get(still, :original_effect) == nil
+    end
+
+    test ":arm_one_shot on chain-marker with effect: :conditional → {:error, :incompatible_with_conditional}; ETS unchanged (Req 9 parallel guard)" do
+      owner = self()
+
+      marker = %{
+        __chain__: true,
+        chain_id: :cm_arm04,
+        step_count: 1,
+        owner: owner,
+        direction: :server,
+        source: :line,
+        pattern: ~r/^cm_arm04$/,
+        effect: :conditional,
+        enabled: true,
+        original_effect: nil,
+        notify: owner
+      }
+
+      :ets.insert(:eclipse_triggers_server_line, {{owner, :cm_arm04}, marker})
+
+      assert {:error, :incompatible_with_conditional} =
+               GenServer.call(TriggerDispatcher, {:arm_one_shot, :cm_arm04, owner, :gag_once})
+
+      # ETS row must be unchanged
+      [{_, still}] = :ets.lookup(:eclipse_triggers_server_line, {owner, :cm_arm04})
+      assert Map.get(still, :effect) == :conditional
+      assert Map.get(still, :original_effect) == nil
+    end
+
+    test ":arm_one_shot on length-1 chain-marker — chain skeleton NOT touched (D-18 runtime stash on marker only)" do
+      owner = self()
+
+      # Register a real chain so a skeleton exists in :eclipse_chain_skeletons
+      {:ok, _} =
+        Eclipse.Triggers.register_chain(%Eclipse.Chain{
+          id: :cm_arm05,
+          owner: owner,
+          direction: :server,
+          steps: [%{source: :line, pattern: ~r/^cm_arm05$/, modifiers: %{}}],
+          step_count: 1,
+          effect: :none,
+          reset_on_prompt: false,
+          handler_fn: :on_cm_arm05
+        })
+
+      # Capture skeleton's original effect before arming
+      [{_, skeleton_before}] = :ets.lookup(:eclipse_chain_skeletons, {owner, :cm_arm05})
+      assert Map.get(skeleton_before, :effect) == :none
+
+      assert :ok = GenServer.call(TriggerDispatcher, {:arm_one_shot, :cm_arm05, owner, :gag_once})
+
+      # Skeleton must NOT have changed (D-18 — runtime stash lives on marker only)
+      [{_, skeleton_after}] = :ets.lookup(:eclipse_chain_skeletons, {owner, :cm_arm05})
+      assert Map.get(skeleton_after, :effect) == :none
+      assert Map.get(skeleton_after, :original_effect, :not_present) == :not_present
+
+      # Bucket-walk marker SHOULD have been updated
+      [{_, marker}] = :ets.lookup(:eclipse_triggers_server_line, {owner, :cm_arm05})
+      assert Map.get(marker, :effect) == :gag_once
+      assert Map.get(marker, :original_effect) == :none
+    end
+  end
 end

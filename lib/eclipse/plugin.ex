@@ -287,7 +287,11 @@ defmodule Eclipse.Plugin do
     :as,
     :reset_on_prompt,
     :timeout,
-    :idle_timeout
+    :idle_timeout,
+    # Phase 6.2 Req 5 — chain-root-only; non-first-step occurrences are
+    # accepted by the whitelist but silently ignored (mirrors reset_on_prompt /
+    # timeout / idle_timeout precedent from Phase 6.1).
+    :enabled
   ]
 
   # -------------------------------- oc_match ----------------------------------
@@ -572,6 +576,28 @@ defmodule Eclipse.Plugin do
       description:
         ":replace requires a literal value or `do BODY end` block " <>
           "(e.g. `oc_match SPEC, :replace, \"value\"` or `oc_match SPEC, :replace do ... end`)"
+  end
+
+  # Phase 6.2 Req 10 — reject :gag_once and :replace_once at the positional
+  # flag surface. These are runtime-only effects; the declarative spec-opt form
+  # has no sensible semantics for "fire once then revert" because that requires
+  # runtime state. Clause placed BEFORE the catchall so the friendly message
+  # beats the generic "unknown flag" fallthrough.
+  defp parse_match_flag_arity2(flag, caller) when flag in [:gag_once, :replace_once] do
+    arity =
+      case flag do
+        :gag_once -> "1,2"
+        :replace_once -> "2,3"
+      end
+
+    raise CompileError,
+      file: caller.file,
+      line: caller.line,
+      description:
+        "#{inspect(flag)} is a runtime-only effect; use " <>
+          "`Eclipse.Triggers.#{flag}/#{arity}` at runtime instead. " <>
+          "Declarative one-shot effects are not supported because " <>
+          "'fire once then revert' only has meaning relative to a runtime state change."
   end
 
   defp parse_match_flag_arity2(other, caller) do
@@ -1469,21 +1495,44 @@ defmodule Eclipse.Plugin do
       # preserved verbatim here; normalization to `nil` happens in
       # validate_chain!/2.
       timeout: Keyword.get(opts, :timeout),
-      idle_timeout: Keyword.get(opts, :idle_timeout)
+      idle_timeout: Keyword.get(opts, :idle_timeout),
+      # Phase 6.2 Req 5 — chain-root-only enabled bit; validate_chain!/2
+      # reads this from first_step only. Non-first-step enabled: values are
+      # accepted by the whitelist but nil here (silently ignored).
+      enabled: Keyword.get(opts, :enabled)
     }
   end
 
   # Phase 6.1 Plan 02 (Task 3) — reject keys not in @allowed_spec_opt_keys.
+  # Phase 6.2 Req 10 — dedicated arm for :gag_once / :replace_once BEFORE the
+  # unknown-key fallback so the message includes the runtime API pointer.
   defp validate_spec_opt_keys!(opts, env) do
-    Enum.each(Keyword.keys(opts), fn key ->
-      unless key in @allowed_spec_opt_keys do
+    Enum.each(Keyword.keys(opts), fn
+      key when key in [:gag_once, :replace_once] ->
+        arity =
+          case key do
+            :gag_once -> "1,2"
+            :replace_once -> "2,3"
+          end
+
         raise CompileError,
           file: env.file,
           line: env.line,
           description:
-            "#{@unknown_spec_opt_phrase} `:#{key}` on `oc_match` — " <>
-              "allowed keys: #{inspect(@allowed_spec_opt_keys)}"
-      end
+            "spec-opt `:#{key}` is a runtime-only effect; use " <>
+              "`Eclipse.Triggers.#{key}/#{arity}` at runtime instead. " <>
+              "Declarative one-shot effects are not supported because " <>
+              "'fire once then revert' only has meaning relative to a runtime state change."
+
+      key ->
+        unless key in @allowed_spec_opt_keys do
+          raise CompileError,
+            file: env.file,
+            line: env.line,
+            description:
+              "#{@unknown_spec_opt_phrase} `:#{key}` on `oc_match` — " <>
+                "allowed keys: #{inspect(@allowed_spec_opt_keys)}"
+        end
     end)
   end
 
@@ -1771,6 +1820,27 @@ defmodule Eclipse.Plugin do
     raw_timeout = first_step.timeout
     raw_idle_timeout = first_step.idle_timeout
 
+    # Phase 6.2 Req 5 — chain-root-only `enabled` bit. Sourced from
+    # `first_step.enabled` only; non-first-step `enabled:` keywords are
+    # silently ignored (mirrors reset_on_prompt / timeout / idle_timeout
+    # chain-root-only semantic). Default true when absent (nil).
+    enabled =
+      case first_step.enabled do
+        nil ->
+          true
+
+        v when is_boolean(v) ->
+          v
+
+        other ->
+          raise CompileError,
+            file: env.file,
+            line: env.line,
+            description:
+              "`enabled:` must be a boolean — got #{inspect(other)} in chain " <>
+                "#{inspect(chain.def_name)}"
+      end
+
     # Site B (SPEC Req. 6/7 acceptance lines 336) — type validation.
     Enum.each([{:timeout, raw_timeout}, {:idle_timeout, raw_idle_timeout}], fn
       {_key, nil} ->
@@ -1855,14 +1925,23 @@ defmodule Eclipse.Plugin do
 
     effect = List.last(effects_per_step) || :none
 
-    # `:gag` and `{:replace, _}` are length-1 only. On multi-step chains the
-    # terminator step is just the last frame of an aggregate match — gagging
-    # or replacing only that line leaves the prior frames visible, which is
-    # never what the author wants. Multi-step chains may only declare
-    # `:none` (handler does the work) or `:conditional` (handler decides).
+    # `:gag`, `{:replace, _}`, `:gag_once`, and `{:replace_once, _}` are
+    # length-1 only. On multi-step chains the terminator step is just the last
+    # frame of an aggregate match — gagging or replacing only that line leaves
+    # the prior frames visible, which is never what the author wants. Multi-step
+    # chains may only declare `:none` (handler does the work) or `:conditional`
+    # (handler decides).
+    #
+    # Phase 6.2 Req 11 — defense-in-depth extension for :gag_once and
+    # {:replace_once, _}. Because Req 10 rejects these at the positional flag
+    # surface earlier in the pipeline, this cond is reached only via a macro-
+    # internal effect-field path (e.g. a future code path that sets effect:
+    # :gag_once without going through parse_match_flag_arity2/2). The extension
+    # ensures the length-1 constraint is complete for the full effect whitelist.
     if chain.step_count > 1 and
          (effect == :gag or match?({:replace_via_ast, _}, effect) or
-            match?({:replace, _}, effect)) do
+            match?({:replace, _}, effect) or
+            effect == :gag_once or match?({:replace_once, _}, effect)) do
       raise CompileError,
         file: env.file,
         line: env.line,
@@ -1872,17 +1951,20 @@ defmodule Eclipse.Plugin do
             ":none or :conditional. (#{inspect(chain.def_name)})"
     end
 
-    # Site F — attach resolved timer values back to the chain map. The
-    # build_register_calls/1 quote block reads chain.timeout / chain.idle_timeout
-    # via unquote/1 directly (positive integer literals or nil — both safe
-    # to unquote without Macro.escape).
+    # Site F — attach resolved timer values and enabled bit back to the chain
+    # map. The build_register_calls/1 quote block reads chain.timeout /
+    # chain.idle_timeout / chain.enabled via unquote/1 directly (positive
+    # integer literals, nil, or boolean — all safe to unquote without
+    # Macro.escape).
     Map.merge(chain, %{
       direction: direction,
       reset_on_prompt: reset_on_prompt,
       effect: effect,
       handler_fn: chain.def_name,
       timeout: resolved_timeout,
-      idle_timeout: resolved_idle_timeout
+      idle_timeout: resolved_idle_timeout,
+      # Phase 6.2 Req 5 — enabled bit from chain-root step (default true).
+      enabled: enabled
     })
   end
 
@@ -2073,6 +2155,9 @@ defmodule Eclipse.Plugin do
             # so they are safe to unquote/1 directly without Macro.escape.
             timeout: unquote(chain.timeout),
             idle_timeout: unquote(chain.idle_timeout),
+            # Phase 6.2 Req 5 — boolean `enabled` bit is unquote-safe
+            # without Macro.escape (no struct/reference in a boolean).
+            enabled: unquote(chain.enabled),
             notify: self()
           })
         end
