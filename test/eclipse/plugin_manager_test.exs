@@ -324,6 +324,71 @@ defmodule Eclipse.PluginManagerTest do
     assert Process.alive?(pm)
   end
 
+  @tag :plg03
+  test "ETS-TRANSFER ownership guard: stale transfer must NOT delete a recreated named table" do
+    # Race condition: a previous plugin's death heir-transferred its named
+    # public table to PluginManager. Before PM processes the :ETS-TRANSFER
+    # message, the table is deleted by a different path and a fresh process
+    # recreates the same-named table. For named public tables, `:ets.delete(tid)`
+    # operates by name from ANY process — without an ownership guard in the
+    # handler, this would destroy the freshly-recreated table.
+    pm = Process.whereis(Eclipse.PluginManager)
+    assert is_pid(pm)
+
+    name = :eclipse_test_ownership_guard
+
+    # Step 1: original owner creates the table with PM as heir, then dies.
+    parent = self()
+
+    owner =
+      spawn(fn ->
+        :ets.new(name, [:named_table, :public, {:heir, pm, nil}])
+        send(parent, :owner_ready)
+        receive do: (:die -> :ok)
+      end)
+
+    assert_receive :owner_ready
+
+    # Synchronize: pause PM by sending a slow operation it processes BEFORE
+    # the upcoming :ETS-TRANSFER. We simulate the busy state by holding the
+    # handler open via a sys-suspend.
+    :sys.suspend(pm)
+
+    Process.exit(owner, :shutdown)
+    # Wait for the transfer message to land in PM's mailbox.
+    Process.sleep(20)
+
+    # While PM is suspended, delete the table from outside (test process is
+    # not the owner, but :ets.delete by name on a named public table works).
+    :ets.delete(name)
+    assert :ets.whereis(name) == :undefined
+
+    # Recreate the table from a fresh owner — this simulates a new plugin
+    # starting and creating its table.
+    new_owner =
+      spawn(fn ->
+        :ets.new(name, [:named_table, :public])
+        send(parent, :new_owner_ready)
+        receive do: (:die -> :ok)
+      end)
+
+    assert_receive :new_owner_ready
+    refute :ets.whereis(name) == :undefined
+
+    # Now let PM process the stale :ETS-TRANSFER. With the ownership guard,
+    # the handler sees the new owner and skips deletion.
+    :sys.resume(pm)
+
+    # Give PM a tick to process the message.
+    _ = :sys.get_state(pm)
+
+    assert :ets.whereis(name) != :undefined,
+           "stale :ETS-TRANSFER deleted the recreated table — ownership guard regressed"
+
+    # Cleanup
+    send(new_owner, :die)
+  end
+
   # ---------------------------------------------------------------------------
   # middleware_chain/1 — sorted [{module, table_or_nil}] for the requested
   # direction. Phase 05.2 Plan 06 (D-20) added this discovery API replacing

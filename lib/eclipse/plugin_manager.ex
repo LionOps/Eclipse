@@ -387,16 +387,25 @@ defmodule Eclipse.PluginManager do
   # requires the calling process to be the owner of a public table).
   @impl GenServer
   def handle_call({:drop_inherited_table, name}, _from, state) when is_atom(name) do
-    case :ets.whereis(name) do
+    # Phase 6.2 ownership guard — see :ETS-TRANSFER handler comment. Even on
+    # this synchronous path, the table may belong to a freshly-started plugin
+    # (e.g. the caller raced with another start that already recreated it).
+    # Only delete when PluginManager is the owner.
+    self = self()
+
+    case :ets.info(name, :owner) do
       :undefined ->
         # Already gone — the :"ETS-TRANSFER" message was already processed,
-        # or the table was never created. Either way, dispatcher's :ets.new
-        # will succeed.
+        # or the table was never created.
         :ok
 
-      tid ->
+      ^self ->
         # Owned by PluginManager (heir transfer); delete is legal.
-        :ets.delete(tid)
+        :ets.delete(name)
+
+      _other ->
+        # Owned by someone else (re-created by a different plugin). Leave it.
+        :ok
     end
 
     {:reply, :ok, state}
@@ -632,16 +641,27 @@ defmodule Eclipse.PluginManager do
     # Same delete behavior for any other inherited tables (e.g. crashed plugin
     # ETS state) — the dispatcher / plugin will recreate on restart.
     #
-    # Phase 05.3 D-11 (WR-01) — narrowed rescue. With CR-03's sync coordination
-    # in place (D-08 — TriggerDispatcher's handle_continue calls back via
-    # {:drop_inherited_table, name}), the only remaining failure mode of
-    # :ets.delete/1 is ArgumentError on a stale tid (table already deleted via
-    # the sync path). Bare `rescue _` masked unrelated bugs; narrow to
-    # ArgumentError so genuine defects surface.
-    try do
-      :ets.delete(table)
-    rescue
-      ArgumentError -> :ok
+    # Phase 6.2 fix — ownership guard. For named public tables, `:ets.delete(tid)`
+    # operates by name from ANY process (named-table delete is not owner-gated).
+    # If this :ETS-TRANSFER was queued while PluginManager was busy AND the
+    # original table got deleted by a different path AND a fresh plugin start
+    # already created a new table with the same name, an unguarded delete here
+    # would destroy the NEW table. Guard by checking that PluginManager is still
+    # the owner — if not, the table was already recreated and this handler must
+    # not touch it. `:ets.info(table, :owner)` returns `:undefined` if the table
+    # is gone (still a no-op).
+    self = self()
+
+    case :ets.info(table, :owner) do
+      ^self ->
+        try do
+          :ets.delete(table)
+        rescue
+          ArgumentError -> :ok
+        end
+
+      _other ->
+        :ok
     end
 
     {:noreply, state}
