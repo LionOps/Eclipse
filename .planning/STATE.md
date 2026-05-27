@@ -2,16 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
-status: ready_to_plan
-last_updated: 2026-05-20T16:44:44.758Z
-last_activity: 2026-05-20 -- Phase 06.2 execution started
+status: completed
+last_updated: "2026-05-26T15:55:35.300Z"
+last_activity: 2026-05-26 -- Phase 06.3 marked complete
 progress:
   total_phases: 10
-  completed_phases: 0
-  total_plans: 6
-  completed_plans: 6
-  percent: 0
-stopped_at: Phase 06.2 complete (6/6) — ready to discuss Phase 6.3
+  completed_phases: 1
+  total_plans: 5
+  completed_plans: 5
+  percent: 10
 ---
 
 # Project State
@@ -19,16 +18,16 @@ stopped_at: Phase 06.2 complete (6/6) — ready to discuss Phase 6.3
 ## Project Reference
 
 **Core value:** A reliable, extensible proxy with a plugin architecture that enables game automation without being limited by client-side performance or language constraints.
-**Current focus:** Phase 6.3 — chain cancellation handler decorator (inserted, proposed)
+**Current focus:** Phase 06.3 — chain-cancellation-handler-decorator-inserted-proposed
 
 ## Current Position
 
-Phase: 6.3
-Plan: Not started
-Status: Ready to plan
-Last activity: 2026-05-20
+Phase: 06.3 — COMPLETE
+Plan: 2 of 5
+Status: Phase 06.3 complete
+Last activity: 2026-05-26 -- Phase 06.3 marked complete
 
-Progress: [########....] 67%  (Phases 1, 1.1, 2, 3, 4, 5, 6, 6.1 complete — 8 of 12)
+Progress: [██████████] 100%
 
 ## Completed Phases
 
@@ -74,6 +73,7 @@ Progress: [########....] 67%  (Phases 1, 1.1, 2, 3, 4, 5, 6, 6.1 complete — 8 
 - Phase 6 Plan 06: Bidirectional ConnectionHandler — client TCP path now line-buffers via `state.client_line_buffer` (D-06 — `:client` mode LineBuffer captures terminator per D-07) AND parses client-direction telnet via `state.client_parser` (Eclipse.TelnetParser feed). Private `process_client_events/2` mirrors `process_server_events/2` on a smaller scale: `{:text, _}` → LineBuffer.feed → `:line` segments; `{:subneg, @gmcp, _}` → GmcpParser.parse + unconditional `source: :client` override (T-06-06 mitigation) → `:gmcp` segments; catch-all → M-4 (REVIEWS) `Logger.debug` + drop. All segments flow through `state.client_chain` (Plan 04A's bidirectional dispatcher) and encode + write to `state.server_socket` via `:gen_tcp.send`. Public `Eclipse.ConnectionHandler.inject/2` (D-10) — single proxy-injection primitive with `@spec inject(pid(), Eclipse.Segment.t()) :: :ok`. Two `handle_info({:inject, ...})` clauses (one per `seg.source`) BYPASS both server_chain and client_chain (D-11) — encode + write to the appropriate socket. `:server` source → write to client socket via `state.transport.send`; `:client` source → write to server socket via `:gen_tcp.send`. L-4 (REVIEWS) refactor — `encode_with_terminator/1`'s `:line` clause now explicitly delegates to `Eclipse.Segment.encode/1` (which honors per-segment `:terminator` per Plan 02); the historical hardcoded `text <> "\r\n"` is REMOVED from connection_handler.ex entirely. Removed `:call_without_opaque` dialyzer ignore for connection_handler.ex — Plan 06's LineBuffer-driven path no longer constructs `Eclipse.Segment.line/3` inline at the call site, so the MapSet opacity false positive is gone (LineBuffer's emitter wraps the `@dialyzer {:no_contracts}` suppression). 4 commits (TDD — 2 RED + 2 GREEN); test suite 334→351 (+17 net new); dialyzer 8/8 baseline preserved; credo --strict clean. BLOCKER #3 lifted from Plan 07 — single file modified (connection_handler.ex). Pattern: bidirectional TCP path symmetry — client TCP handle_info now mirrors server TCP handle_info structurally (parser feed → reduce events into segments → run chain → encode + send → state with parser + line buffer threaded). Pattern: source-override at the parsing boundary — when a parser's contract returns a default source value but the call site needs a different one, override unconditionally with `%{seg | source: <new>}` immediately after the parse call as both a security mitigation and a correctness contract. Pattern: ExUnit.CaptureLog `:level` option is the *capture* threshold, not the *runtime* threshold — tests asserting `Logger.debug` output must save+raise+restore Logger.level around the capture_log block.
 - Phase 6 Plan 07: Eclipse.Plugins.Ping built-in (D-12 worked example) lands at `lib/eclipse/plugins/ping.ex` — `use Eclipse.Plugin, name: :eclipse_ping, deps: []` + `match {:gmcp, "Eclipse.Ping", direction: :client, effect: :gag}` + arity-4 `on_ping/4` that builds `Segment.gmcp("Eclipse.Pong", %{ts: System.system_time(:millisecond)}, :server)` and routes via `ConnectionHandler.inject/2`. The plugin autoloads via `Eclipse.Application`'s plugin_list prefix in BOTH test mode and production mode (D-12 — framework-shipped, not opt-in). The historical `unless plugin_list == []` guard in `Eclipse.Application.start/2` was removed (Rule 1 — Elixir's type checker correctly identified the dead branch since plugin_list is now never empty). STR-06 acceptance landed in `test/eclipse/plugin_test.exs` Phase 6 STR-06 describe block — 3 end-to-end @alias tests using the new `Eclipse.TestPlugins.AliasReplacer` fixture (with NAMED `&__MODULE__.replace_kk/2` reference, NOT inline closure, so module-attribute storage round-trip is safe). M-2 acceptance — setup invokes `__eclipse_register_chains__/0` synchronously from the test process; no Process.sleep. STR-07 acceptance landed via `test/eclipse/eclipse_ping_test.exs` un-skip — 5 active tests pinning the Eclipse.Ping → Eclipse.Pong round-trip + gag-at-proxy→server-boundary; setup uses real :gen_tcp loopback for state.server_socket so absence-of-bytes can be observed via :gen_tcp.recv timeout. Pattern: built-in framework plugin via Application autoload prefix — every future Eclipse.Plugin.* / Eclipse.Trigger.* / Eclipse.Config.* core command will follow the same shape (`{Module, []} | profile_plugins`) in both test and production branches. Pattern: test-process-as-chain-owner for end-to-end @alias tests via synchronous `__eclipse_register_chains__/0` invocation — eliminates timing flakiness vs PluginSupervisor.start_plugin + Process.sleep. Pattern: re-invoke `handle_info({:inject, ...}, state)` from the test process when the test process IS the conn pid (production conn pid's mailbox does this naturally; tests must explicitly pump). 4 deviations auto-fixed (1 Rule 1 type-checker bug, 1 Rule 1 leftover :plan_05_pending skip on connection_handler_test.exs:1518 that Plan 05 SUMMARY missed, 2 Rule 1 false-positive dialyzer ignores for ping.ex). Manifest expanded from plan's 4 files to 8 files (3 lib, 5 tests, 1 dialyzer-config). BLOCKER #3 manifest gate satisfied — `lib/eclipse/connection_handler.ex` is NOT in any Plan 07 commit. Phase gate green: `mix test` 351→359 (+8 net new); `mix dialyzer` 8/8→10/10 clean (2 new false-positive ignores); `mix credo --strict` baseline preserved (6 readability + 1 software design — 0 introduced); `grep -rn "^\s*@trigger\s" lib/ test/` exactly 1 hit (the deliberate Req. 9 CompileError test in plugin_test.exs:307). Phase 6 COMPLETE — all 8 plans landed; STR-05 through STR-10 have full acceptance coverage.
 - Phase 6.1: cancel_on + timeout: + idle_timeout: shipped (PR #21, merged 2026-05-19, commit c55fdd8). DSL macro renamed `cancel_on` → `oc_cancel_on` per quick task 260515-kx1 (commit 54d16b6, 2026-05-15) to conform with the oc_ bigram-prefix convention. Cursor ETS row reshape `{key, step_index, ctx}` → `{key, step_index, ctx, timer_ref}` landed. `{:chain_cancelled, id, reason}` message contract + default no-op `handle_info` clause + `__before_compile__/1` clause-injection boundary established — these are the substrate Phase 6.3 builds on.
+- [Phase ?]: Phase 6.3 Plan 05 (WR-02 gap closure): added shared wrap_unused_reason_ast/2 helper called from both build_per_def_on_cancelled_clauses/2 and build_module_default_on_cancelled_clauses/3. When reason_ast is a bare non-underscore-prefixed variable, the helper prepends '_ = unquote(reason_ast)' to the body so the def-head binding counts as used under mix compile --warnings-as-errors --force. D-08 var-name preservation intact (def head pattern unchanged). Real-on-disk fixture compile test in test/eclipse/plugin/oc_on_cancelled_warnings_test.exs (Code.eval_string does not propagate --warnings-as-errors). Phase 6.3 HUMAN-UAT now 2/2 pass; phase complete.
 
 ### Pending Todos
 
@@ -102,6 +102,6 @@ None.
 
 ## Session Continuity
 
-Last session: 2026-05-20T02:30:45.711Z
-Resume file: .planning/phases/06.2-trigger-enable-disable-one-shot-effects-inserted/06.2-01-PLAN.md
+Last session: 2026-05-26T15:37:06.547Z
+Resume file: None
 Last action: Phase 6.1 PR #21 merged to main (commit c55fdd8). Synced local main, deleted phase branch. Next: `/gsd-spec-phase 6.2` (Trigger enable/disable + one-shot effects) — already has rich INSERTED decisions + UAT regression targets in ROADMAP.md; spec-phase will lock SPEC.md and surface any remaining ambiguities. Phase 6.3 (chain-cancellation handler decorator) is also eligible now since 6.1 shipped the substrate, but is queued behind 6.2 per roadmap order.

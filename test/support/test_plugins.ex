@@ -695,6 +695,182 @@ defmodule Eclipse.TestPlugin.ChainIdleTimeout do
 end
 
 # ---------------------------------------------------------------------------
+# Phase 06.3 Plan 03 — oc_on_cancelled / oc_on_cancelled_default test fixtures.
+#
+# Three long-lived fixture modules for runtime dispatch tests. Each follows
+# Pattern F: `use Eclipse.Plugin`, `eclipse_init` storing `target: pid`,
+# handlers forward discriminator atoms to `state[:target]` (WR-03 lenient
+# access). All length-N chains use `reset_on_prompt: false` + `idle_timeout:
+# 60_000` so the cursor lives across events without triggering the "both timers
+# disabled" CompileError.
+#
+#   * `OnCancelledLengthN` — per-def `oc_on_cancelled` with all three SPEC-locked
+#     reasons. Used to test D-04 per-def precedence + D-08 var-name preservation
+#     + UAT-1 (all three reasons route to their clause) + UAT-2 (fallthrough).
+#
+#   * `OnCancelledDefaultPlugin` — module-level `oc_on_cancelled_default` on a
+#     module with both a length-N chain AND a length-1 chain. Used to test
+#     D-13 module-default fallback (UAT-3) + D-15 silent-skip for length-1.
+#
+#   * `OnCancelledMixed` — module-level default + per-def covering only
+#     `:cancel_on`. Used to test D-04 full precedence ladder (UAT-4): per-def
+#     clause fires for `:cancel_on`; default fires for uncovered reasons.
+# ---------------------------------------------------------------------------
+
+defmodule Eclipse.TestPlugin.OnCancelledLengthN do
+  @moduledoc """
+  Phase 6.3 Plan 03 — per-def `oc_on_cancelled` fixture covering all three
+  SPEC-locked reasons.
+
+  * `oc_on_cancelled` block covers `:cancel_on`, `:idle_timeout`, and
+    `:absolute_timeout` — one literal-atom clause per reason.
+  * Length-N chain with `reset_on_prompt: false` + `idle_timeout: 60_000`
+    (required for the cursor to live without the D-01 "both timers disabled"
+    CompileError; 60s is well outside the test slack window).
+  * Each handler clause sends a discriminator atom to `state[:target]`.
+    Tests use `assert_receive :per_def_cancel_on, 100` etc.
+
+  UAT-1 runtime coverage: send `{:chain_cancelled, :on_begin_end, :cancel_on}` →
+  `assert_receive :per_def_cancel_on`. Repeat for `:idle_timeout` and
+  `:absolute_timeout`.
+
+  UAT-2 fallthrough: define a separate inline fixture with ONLY `:cancel_on`
+  covered; send `:idle_timeout` → `refute_receive`.
+  """
+  use Eclipse.Plugin, name: :test_plugin_on_cancelled_length_n, deps: []
+
+  oc_on_cancelled do
+    :cancel_on ->
+      send_discriminator(state, :per_def_cancel_on)
+      state
+
+    :idle_timeout ->
+      send_discriminator(state, :per_def_idle_timeout)
+      state
+
+    :absolute_timeout ->
+      send_discriminator(state, :per_def_absolute_timeout)
+      state
+  end
+
+  oc_match({:line, ~r/^begin$/, reset_on_prompt: false, idle_timeout: 60_000})
+  oc_then({:line, ~r/^end$/})
+
+  def on_begin_end(_ctx, _seg, _conn_pid, state), do: {:ok, state}
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_on_cancelled_length_n, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+
+  defp send_discriminator(state, atom) do
+    if t = state[:target], do: send(t, atom)
+  end
+end
+
+defmodule Eclipse.TestPlugin.OnCancelledDefaultPlugin do
+  @moduledoc """
+  Phase 6.3 Plan 03 — module-level `oc_on_cancelled_default` fixture.
+
+  * `oc_on_cancelled_default` covers all three reasons via a bound-variable
+    wildcard `reason -> ...`, forwarding `{:default, reason}` to the target.
+  * ONE length-N chain (`:on_lstart_lend`) — module default attaches to it.
+  * ONE length-1 chain (`:on_once`) — module default is silently skipped (D-15);
+    SPEC Req. 10 no-op absorbs `{:chain_cancelled, :on_once, _}`.
+
+  UAT-3: send `{:chain_cancelled, :on_lstart_lend, :cancel_on}` → `assert_receive
+  {:default, :cancel_on}`. Repeat for `:idle_timeout` and `:absolute_timeout`.
+
+  D-15 silent-skip: send `{:chain_cancelled, :on_once, :cancel_on}` →
+  `refute_receive {:default, _}`.
+  """
+  use Eclipse.Plugin, name: :test_plugin_on_cancelled_default, deps: []
+
+  oc_on_cancelled_default do
+    reason ->
+      send_discriminator(state, {:default, reason})
+      state
+  end
+
+  oc_match({:line, ~r/^lstart$/, reset_on_prompt: false, idle_timeout: 60_000})
+  oc_then({:line, ~r/^lend$/})
+
+  def on_lstart_lend(_ctx, _seg, _conn_pid, state), do: {:ok, state}
+
+  # Length-1 chain — proves D-15 silent-skip (module default does NOT attach).
+  oc_match({:line, ~r/^once$/})
+
+  def on_once(_ctx, _seg, _conn_pid, state), do: {:ok, state}
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_on_cancelled_default, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+
+  defp send_discriminator(state, msg) do
+    if t = state[:target], do: send(t, msg)
+  end
+end
+
+defmodule Eclipse.TestPlugin.OnCancelledMixed do
+  @moduledoc """
+  Phase 6.3 Plan 03 — full D-04 precedence fixture (per-def + module-default).
+
+  * `oc_on_cancelled_default` wildcard covers all three SPEC-locked reasons,
+    forwarding `{:default, reason}` to the target.
+  * Per-def `oc_on_cancelled` on the length-N chain covers ONLY `:cancel_on`,
+    forwarding `:per_def_cancel_on` to the target.
+
+  D-04 precedence ladder for `{:chain_cancelled, :on_mstart_mend, reason}`:
+    - `:cancel_on` → per-def clause fires → `:per_def_cancel_on`
+    - `:idle_timeout` → per-def gap → module-default fires → `{:default, :idle_timeout}`
+    - `:absolute_timeout` → per-def gap → module-default fires → `{:default, :absolute_timeout}`
+
+  UAT-4 precedence: per-def covered reason sends `:per_def_cancel_on` AND does
+  NOT send `{:default, :cancel_on}`. Uncovered reasons send `{:default, reason}`.
+  """
+  use Eclipse.Plugin, name: :test_plugin_on_cancelled_mixed, deps: []
+
+  oc_on_cancelled_default do
+    reason ->
+      send_discriminator(state, {:default, reason})
+      state
+  end
+
+  oc_on_cancelled do
+    :cancel_on ->
+      send_discriminator(state, :per_def_cancel_on)
+      state
+  end
+
+  oc_match({:line, ~r/^mstart$/, reset_on_prompt: false, idle_timeout: 60_000})
+  oc_then({:line, ~r/^mend$/})
+
+  def on_mstart_mend(_ctx, _seg, _conn_pid, state), do: {:ok, state}
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_plugin_on_cancelled_mixed, deps: []},
+       target: Keyword.get(opts, :target)
+     }}
+  end
+
+  defp send_discriminator(state, msg) do
+    if t = state[:target], do: send(t, msg)
+  end
+end
+
+# ---------------------------------------------------------------------------
 # Phase 05.3 D-14 — supervised-start helper for the plugin test sweep (D-12).
 # Wraps Eclipse.PluginSupervisor.start_plugin/2 with a symmetric on_exit
 # stop. Each test gets its own supervised plugin pid owning its ETS table;

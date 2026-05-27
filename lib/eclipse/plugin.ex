@@ -270,6 +270,17 @@ defmodule Eclipse.Plugin do
   @both_timers_disabled_phrase "opting out of prompt-flush requires at least one armed timer"
   @unknown_spec_opt_phrase "unknown spec-opt"
 
+  # Phase 6.3 — oc_on_cancelled / oc_on_cancelled_default error-message phrases.
+  # Each anchor is matched by tests in the 6.3 test suite; keep all raise sites
+  # referencing these attributes so a future rewording propagates atomically.
+  @on_cancelled_length_n_required_phrase "oc_on_cancelled requires length-N chain"
+  @on_cancelled_unknown_reason_phrase "oc_on_cancelled clause reason must be one of [:cancel_on, :absolute_timeout, :idle_timeout] or a wildcard"
+  @on_cancelled_multi_block_phrase "multiple oc_on_cancelled blocks above the same def are not allowed; merge clauses into a single block"
+  @on_cancelled_default_multi_block_phrase "multiple oc_on_cancelled_default blocks in the same module are not allowed; merge clauses into a single block"
+  @on_cancelled_arity_phrase "oc_on_cancelled accepts a single `do BODY end` block; no positional flags or spec-opts"
+  @on_cancelled_default_arity_phrase "oc_on_cancelled_default accepts a single `do BODY end` block; no positional flags or spec-opts"
+  @on_cancelled_clause_shape_phrase "oc_on_cancelled clauses must be of the form `<reason_atom_or_wildcard> -> <body>`; guards, multi-head clauses, struct/tuple/list patterns are not supported"
+
   # Phase 6.1 Plan 02 — spec-opt key whitelist for `oc_match` / `oc_then` /
   # `oc_then_maybe`. Any key NOT in this list raises CompileError via
   # `validate_spec_opt_keys!/2` (called from `normalize_tuple_step!/6`).
@@ -558,6 +569,219 @@ defmodule Eclipse.Plugin do
           "for cancel-line side-effects"
   end
 
+  # -------- oc_on_cancelled / oc_on_cancelled_default --------
+
+  # Phase 6.3 — per-def cancellation handler decorator. Compiles a `do BODY end`
+  # block of case-style `reason -> body` clauses into `handle_info/2` heads that
+  # match `{:chain_cancelled, <chain_id>, <reason>}`. Exactly one block per chain
+  # def; second block raises CompileError (D-10). Length-1 chains raise at
+  # `validate_chain!/2` time (D-15). Clause syntax: SPEC-locked literal atoms
+  # (`:cancel_on`, `:absolute_timeout`, `:idle_timeout`) or wildcard (`_` /
+  # bound-variable). Guards and unknown atoms are rejected (D-06). Pairing uses
+  # `__CALLER__.line` capture — NOT `__on_definition__/6`'s env.line (D-16).
+
+  @doc """
+  Declare per-def cancellation handler clauses, co-locating them with the chain
+  declaration. Compiles to `handle_info({:chain_cancelled, <chain_id>, <reason>}, state)`
+  clauses injected by `__before_compile__/1` after any author-defined `handle_info`
+  clauses and before the SPEC Req. 10 default no-op.
+
+  ## Usage
+
+      oc_on_cancelled do
+        :cancel_on       -> log_interrupt(state)
+        :idle_timeout    -> log_idle(state)
+        :absolute_timeout -> alert_stuck_chain(state)
+      end
+
+      oc_match {:line, ~r/^You begin channeling Vortex\.$/, reset_on_prompt: false, idle_timeout: 60_000}
+      oc_then  {:line, ~r/^Your channel of Vortex completes\.$/}
+      def on_vortex(_ctx, _seg, _conn_pid, state), do: {:ok, state}
+
+  ## Accepted clause heads
+
+  - SPEC-locked literal atoms: `:cancel_on`, `:absolute_timeout`, `:idle_timeout`
+  - Underscore wildcard: `_ -> body`
+  - Bound-variable wildcard: `reason -> body` (name preserved in scope inside `body`)
+
+  ## Binding
+
+  `state` is implicitly bound in each emitted clause head — the decorator wraps the
+  last expression in `{:noreply, <expr>}`. Authors do not write `{:noreply, ...}`
+  themselves.
+
+  ## Validation
+
+  - Requires a length-N (multi-step) chain — raises `CompileError` on length-1 chains
+    (D-15). There is no cursor on a length-1 chain; cancellation cannot occur.
+  - A second `oc_on_cancelled` block above the same `def` raises `CompileError` citing
+    the first block's line (D-10). Merge additional clauses into the existing block.
+  - Unknown atom literals (any atom outside `:cancel_on`/`:absolute_timeout`/`:idle_timeout`)
+    raise `CompileError`. Guards and complex patterns (struct/tuple/list) are rejected.
+
+  ## Migration from hand-written `handle_info` clauses (D-18)
+
+  The canonical migration target is `lib/eclipse/plugins/uat/chain_controls.ex`.
+  Before the decorator, a plugin would write:
+
+      @impl GenServer
+      def handle_info({:chain_cancelled, chain_id, reason}, state) do
+        case chain_id do
+          :on_channel_complete ->
+            case reason do
+              :cancel_on    -> %{state | last_interrupt: System.monotonic_time()}
+              :idle_timeout -> Logger.warning("idle on channel complete")
+              _             -> state
+            end
+          _ ->
+            state
+        end
+        {:noreply, state}
+      end
+
+  With the decorator, that dispatch is co-located with the chain declaration:
+
+      oc_on_cancelled do
+        :cancel_on    -> %{state | last_interrupt: System.monotonic_time()}
+        :idle_timeout ->
+          Logger.warning("idle on channel complete")
+          state
+      end
+
+      oc_match {:line, ~r/^You begin channeling Vortex\.$/, reset_on_prompt: false, idle_timeout: 60_000}
+      oc_then  {:line, ~r/^Your channel of Vortex completes\.$/}
+      def on_channel_complete(_ctx, _seg, _conn_pid, state), do: {:ok, state}
+
+  Hand-written `handle_info({:chain_cancelled, _, _})` clauses continue to work
+  unchanged (D-17). Author clauses match BEFORE macro-injected clauses per D-02.
+  Plugins can mix styles per chain.
+  """
+  defmacro oc_on_cancelled(do: block) do
+    caller = __CALLER__
+    line = caller.line
+    parsed_clauses = parse_on_cancelled_clauses!(block, caller)
+
+    quote do
+      Module.put_attribute(
+        __MODULE__,
+        :eclipse_on_cancelled,
+        {unquote(Macro.escape(parsed_clauses)), unquote(line)}
+      )
+    end
+  end
+
+  # IN-02 fix: arity-1 catch-all for non-`do:` arguments. Without this clause,
+  # `oc_on_cancelled SPEC` (a bare atom or other expression) falls through to a
+  # generic `FunctionClauseError: no function clause matching in
+  # Eclipse.Plugin.oc_on_cancelled/1` rather than the friendly compile-error
+  # surfaced by the arity-2 and arity-3 fallbacks. Placed AFTER the `do: block`
+  # clause so the kwlist match still wins for legal invocations.
+  defmacro oc_on_cancelled(_arg) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@on_cancelled_arity_phrase}; got `oc_on_cancelled/1` with a non-`do:` argument. " <>
+          "The only legal form is `oc_on_cancelled do CLAUSES end`."
+  end
+
+  defmacro oc_on_cancelled(_arg1, _arg2) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@on_cancelled_arity_phrase}; got `oc_on_cancelled/2`. " <>
+          "The only legal form is `oc_on_cancelled do CLAUSES end`."
+  end
+
+  defmacro oc_on_cancelled(_arg1, _arg2, _arg3) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@on_cancelled_arity_phrase}; got `oc_on_cancelled/3`. " <>
+          "The only legal form is `oc_on_cancelled do CLAUSES end`."
+  end
+
+  @doc """
+  Declare a module-level fallback cancellation handler for all length-N chains in
+  the module that lack per-def `oc_on_cancelled` coverage for a given reason.
+
+  ## Usage
+
+      oc_on_cancelled_default do
+        reason ->
+          :telemetry.execute([:eclipse, :chain, :cancelled], %{count: 1}, %{reason: reason})
+          state
+      end
+
+  ## Semantics
+
+  Precedence per `{chain_id, reason}` (D-04):
+  1. Per-def `oc_on_cancelled` clause for that reason (most specific)
+  2. Module-level `oc_on_cancelled_default` clause for that reason
+  3. SPEC Req. 10 macro-injected default no-op (least specific)
+
+  Each layer fills gaps left by the layer above. Per-def coverage takes precedence;
+  the default fills only the `{chain_id, reason}` pairs that have no per-def handler.
+
+  ## Accepted clause syntax
+
+  Same as `oc_on_cancelled/1`: SPEC-locked literal atoms or wildcard.
+  See `oc_on_cancelled/1` for details.
+
+  ## Rules
+
+  - Exactly one `oc_on_cancelled_default` per module. A second declaration raises
+    `CompileError` citing the first block's line (D-05/D-11).
+  - Length-1 chains are silently skipped — the module default only attaches to
+    length-N chains. SPEC Req. 10 no-op covers length-1 chains.
+  """
+  defmacro oc_on_cancelled_default(do: block) do
+    caller = __CALLER__
+    line = caller.line
+    parsed_clauses = parse_on_cancelled_clauses!(block, caller)
+
+    quote do
+      Module.put_attribute(
+        __MODULE__,
+        :eclipse_on_cancelled_default,
+        {unquote(Macro.escape(parsed_clauses)), unquote(line)}
+      )
+    end
+  end
+
+  # IN-02 fix: arity-1 catch-all for non-`do:` arguments. Mirrors the
+  # `oc_on_cancelled/1` fallback above. Placed AFTER the `do: block` clause
+  # so the kwlist match wins for legal invocations.
+  defmacro oc_on_cancelled_default(_arg) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@on_cancelled_default_arity_phrase}; got `oc_on_cancelled_default/1` " <>
+          "with a non-`do:` argument. The only legal form is " <>
+          "`oc_on_cancelled_default do CLAUSES end`."
+  end
+
+  defmacro oc_on_cancelled_default(_arg1, _arg2) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@on_cancelled_default_arity_phrase}; got `oc_on_cancelled_default/2`. " <>
+          "The only legal form is `oc_on_cancelled_default do CLAUSES end`."
+  end
+
+  defmacro oc_on_cancelled_default(_arg1, _arg2, _arg3) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "#{@on_cancelled_default_arity_phrase}; got `oc_on_cancelled_default/3`. " <>
+          "The only legal form is `oc_on_cancelled_default do CLAUSES end`."
+  end
+
   # ----------------------------- helpers --------------------------------------
 
   # Translate the arity-2 single positional flag into a flags keyword list.
@@ -647,6 +871,217 @@ defmodule Eclipse.Plugin do
     end
   end
 
+  # Phase 6.3 — parse the `do BODY end` block from `oc_on_cancelled` /
+  # `oc_on_cancelled_default` into a list of `{reason_pattern_ast, body_ast}`
+  # tuples. Elixir represents a single `a -> b` clause as `{:->, [], [[a], b]}`
+  # and multiple clauses as `{:__block__, [], [{:->, ...}, ...]}`.
+  #
+  # Accepted clause head shapes:
+  #   - Literal SPEC-locked atoms: :cancel_on, :absolute_timeout, :idle_timeout
+  #   - Underscore wildcard: {:_, [], _}
+  #   - Bound-variable wildcard: {var_name, [], context} where var_name is an
+  #     atom NOT in the SPEC-locked set (so :cancel_on etc. are never variables)
+  #
+  # Rejected:
+  #   - Unknown literal atoms (not in the SPEC-locked set) → @on_cancelled_unknown_reason_phrase
+  #   - Multi-head clauses (`a, b -> ...`) → @on_cancelled_clause_shape_phrase
+  #   - when guards → @on_cancelled_clause_shape_phrase
+  #   - Struct/tuple/list patterns → @on_cancelled_clause_shape_phrase
+  #
+  # Returns: [{reason_pattern_ast, body_ast}, ...] — Plan 02 emits handle_info
+  # heads from this list. The reason_pattern_ast preserves the author's literal
+  # variable name (D-08) so bound-variable wildcards like `reason -> body` have
+  # `reason` in scope inside `body`.
+  @spec_locked_reasons [:cancel_on, :absolute_timeout, :idle_timeout]
+  defp parse_on_cancelled_clauses!(block_ast, caller) do
+    # In Elixir, `do BODY end` with case-style `reason -> body` clauses
+    # compiles to a LIST of `{:->, meta, [[head], body]}` tuples under the
+    # `do:` keyword. A plain `do: expr` block (no `->`) compiles to a regular
+    # AST node. The oc_on_cancelled decorator ONLY accepts the case-style form.
+    clauses =
+      case block_ast do
+        # Empty `do end` block — Elixir lowers this to `{:__block__, [], []}`
+        # rather than `nil` or `[]`. Redirect to the empty-block message so
+        # the author sees a targeted diagnostic instead of the generic
+        # clause-shape one (IN-03 fix).
+        {:__block__, _, []} ->
+          raise CompileError,
+            file: caller.file,
+            line: caller.line,
+            description: "#{@on_cancelled_clause_shape_phrase}; the `do` block must not be empty"
+
+        # Case-style: list of `{:->, ...}` clause tuples
+        items when is_list(items) ->
+          items
+
+        # Single clause that Elixir sometimes represents without wrapping
+        {:->, _meta, _} = single ->
+          [single]
+
+        _ ->
+          raise CompileError,
+            file: caller.file,
+            line: caller.line,
+            description:
+              "#{@on_cancelled_clause_shape_phrase}; " <>
+                "expected `reason -> body` case-style clauses inside the `do` block"
+      end
+
+    # `do: []` (explicit empty kwlist invocation) lands on the `items` branch
+    # above and produces an empty clause list. Surface the same targeted
+    # empty-block message here so the two shapes converge (IN-03).
+    if clauses == [] do
+      raise CompileError,
+        file: caller.file,
+        line: caller.line,
+        description: "#{@on_cancelled_clause_shape_phrase}; the `do` block must not be empty"
+    end
+
+    result_clauses =
+      Enum.map(clauses, fn clause ->
+        case clause do
+          # Guard clause: `[{:when, _, [head, _guard]}] -> body` — the LHS list
+          # contains a :when node when a guard is present.
+          {:->, _meta, [[{:when, _, _} | _], _body]} ->
+            raise CompileError,
+              file: caller.file,
+              line: caller.line,
+              description: "#{@on_cancelled_clause_shape_phrase}; `when` guards are not supported"
+
+          # Well-formed `[head] -> body` — single-element LHS list
+          {:->, _meta, [[head], body]} ->
+            reason_ast = validate_on_cancelled_head!(head, caller)
+            {reason_ast, body}
+
+          # Multi-head clause: `[a, b, ...] -> body` — LHS list has > 1 element
+          {:->, _meta, [heads, _body]} when is_list(heads) and length(heads) > 1 ->
+            raise CompileError,
+              file: caller.file,
+              line: caller.line,
+              description:
+                "#{@on_cancelled_clause_shape_phrase}; multi-head clauses (comma-separated " <>
+                  "patterns on the same clause) are not supported"
+
+          _ ->
+            raise CompileError,
+              file: caller.file,
+              line: caller.line,
+              description: "#{@on_cancelled_clause_shape_phrase}; got an unexpected clause shape"
+        end
+      end)
+
+    # WR-05 fix: detect duplicate clauses (two wildcards, or the same
+    # SPEC-locked atom repeated) HERE in the parser with a user-facing message
+    # instead of letting them slip through to the downstream duplicate-head
+    # assertion (which used to blame "a bug in Eclipse"). The clause SHAPE was
+    # already validated above; uniqueness is the only remaining authoring
+    # mistake that can produce duplicate emitted handle_info heads.
+    #
+    # Tokenization mirrors classify_reason_pattern/1: both underscore and
+    # bound-variable wildcards collapse to :__wildcard__ (they all match
+    # everything — a second wildcard is unreachable). SPEC-locked atoms keep
+    # their literal value so `:cancel_on -> ...` repeated is caught
+    # separately from `:idle_timeout -> ...` also-repeated.
+    duplicate_tokens =
+      result_clauses
+      |> Enum.map(fn {reason_ast, _body} ->
+        case reason_ast do
+          {:_, _, _} -> :__wildcard__
+          {var, _, ctx} when is_atom(var) and is_atom(ctx) -> :__wildcard__
+          atom when is_atom(atom) -> atom
+        end
+      end)
+      |> Enum.frequencies()
+      |> Enum.filter(fn {_token, count} -> count > 1 end)
+      |> Enum.map(fn {token, _count} -> token end)
+
+    if duplicate_tokens != [] do
+      raise CompileError,
+        file: caller.file,
+        line: caller.line,
+        description:
+          "oc_on_cancelled block has duplicate clauses (#{inspect(duplicate_tokens)}) — " <>
+            "multiple wildcards or repeated SPEC-locked atoms make the later clause " <>
+            "unreachable. Each clause head must be unique within the block."
+    end
+
+    result_clauses
+  end
+
+  # Validate a single clause head for oc_on_cancelled / oc_on_cancelled_default.
+  # Returns the head AST unchanged (preserves variable names per D-08).
+  defp validate_on_cancelled_head!(head, caller) do
+    case head do
+      # Underscore wildcard
+      {:_, _meta, _ctx} ->
+        head
+
+      # CR-02 gap closure: variable name that collides with a SPEC-locked reason.
+      # The user almost certainly meant the atom literal `:<var_name>`. Diagnose
+      # with a targeted error instead of falling through to the generic
+      # "complex patterns" message. Placed BEFORE the non-locked variable branch.
+      {var_name, _meta, ctx}
+      when is_atom(var_name) and is_atom(ctx) and
+             var_name in @spec_locked_reasons ->
+        raise CompileError,
+          file: caller.file,
+          line: caller.line,
+          description:
+            "oc_on_cancelled clause head `#{var_name}` looks like an atom but is a variable " <>
+              "name; did you mean `:#{var_name}`? SPEC-locked reasons " <>
+              "(#{Enum.map_join(@spec_locked_reasons, ", ", &":#{&1}")}) must be written with " <>
+              "a leading colon."
+
+      # WR-02 (review iter 2): reject the name `state` as a reason variable.
+      # The emitted def head binds the user's reason name in the message
+      # tuple pattern AND unhygienically binds `state` in the second arg
+      # (via `var!(state)`). Naming the reason variable `state` makes the
+      # two positions an implicit pin in Elixir's pattern matcher: the
+      # clause only matches when the reason atom equals the state map,
+      # which is never. The handler becomes silently unreachable. Reject
+      # with a targeted message before falling through to the permissive
+      # variable-wildcard branch below. Placed BEFORE the non-locked
+      # variable branch so this clause wins.
+      {:state, _meta, ctx} when is_atom(ctx) ->
+        raise CompileError,
+          file: caller.file,
+          line: caller.line,
+          description:
+            "oc_on_cancelled clause head must not be named `state` — that name " <>
+              "shadows the implicit state binding in the emitted handle_info clause " <>
+              "and makes the handler unreachable. Use a different name (e.g. `reason`) " <>
+              "or the underscore wildcard `_`."
+
+      # Variable-name wildcard — any unqualified atom variable that is NOT a
+      # SPEC-locked reason. We check the atom is not in the locked set to
+      # ensure `:cancel_on` etc. always hit the literal-atom branch below.
+      {var_name, _meta, ctx}
+      when is_atom(var_name) and is_atom(ctx) and
+             var_name not in @spec_locked_reasons ->
+        head
+
+      # Literal SPEC-locked atoms — accepted as-is.
+      atom when atom in @spec_locked_reasons ->
+        head
+
+      # Literal atom NOT in the SPEC-locked set — reject with unknown-reason phrase.
+      atom when is_atom(atom) ->
+        raise CompileError,
+          file: caller.file,
+          line: caller.line,
+          description: "#{@on_cancelled_unknown_reason_phrase}: got #{inspect(atom)}"
+
+      # Any other shape (tuple, list, struct pattern, etc.) — reject.
+      _other ->
+        raise CompileError,
+          file: caller.file,
+          line: caller.line,
+          description:
+            "#{@on_cancelled_clause_shape_phrase}; complex patterns (struct, tuple, list) " <>
+              "are not supported as clause heads"
+    end
+  end
+
   # ---------------------------------------------------------------------------
   # `use Eclipse.Plugin` macro
   # ---------------------------------------------------------------------------
@@ -682,7 +1117,16 @@ defmodule Eclipse.Plugin do
           # ("cancel_on takes no spec-opts") instead of "no such import".
           cancel_on: 1,
           cancel_on: 2,
-          cancel_on: 3
+          cancel_on: 3,
+          # Phase 6.3 — oc_on_cancelled / oc_on_cancelled_default decorators.
+          # Arities 2 and 3 are importable so user typos hit the friendly
+          # CompileError stubs instead of "no such import".
+          oc_on_cancelled: 1,
+          oc_on_cancelled: 2,
+          oc_on_cancelled: 3,
+          oc_on_cancelled_default: 1,
+          oc_on_cancelled_default: 2,
+          oc_on_cancelled_default: 3
         ]
 
       @eclipse_name Keyword.get(unquote(opts), :name) || __MODULE__
@@ -708,6 +1152,15 @@ defmodule Eclipse.Plugin do
       # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
       # :eclipse_then/:eclipse_then_maybe (D-05).
       Module.register_attribute(__MODULE__, :eclipse_cancel_on, accumulate: true)
+      # Phase 6.3 — oc_on_cancelled per-def accumulator (parallels :eclipse_cancel_on).
+      # accumulate: true so that two oc_on_cancelled blocks above the same def
+      # produce two entries (observable for the D-10 duplicate-block CompileError).
+      Module.register_attribute(__MODULE__, :eclipse_on_cancelled, accumulate: true)
+      # Phase 6.3 — oc_on_cancelled_default module-level accumulator.
+      # accumulate: true so that two oc_on_cancelled_default blocks produce two
+      # entries (observable for the D-05/D-11 duplicate-block CompileError at
+      # __before_compile__/1 time — a plain attribute would silently overwrite).
+      Module.register_attribute(__MODULE__, :eclipse_on_cancelled_default, accumulate: true)
       Module.register_attribute(__MODULE__, :pattern, accumulate: true)
       Module.register_attribute(__MODULE__, :eclipse_decorator_groups, accumulate: true)
 
@@ -725,7 +1178,10 @@ defmodule Eclipse.Plugin do
         eclipse_then_maybe: 0,
         # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
         # :eclipse_then/:eclipse_then_maybe (D-05).
-        eclipse_cancel_on: 0
+        eclipse_cancel_on: 0,
+        # Phase 6.3 — oc_on_cancelled per-def accumulator claim counter.
+        # eclipse_on_cancelled_default does NOT participate (module-wide, not per-def).
+        eclipse_on_cancelled: 0
       })
 
       @on_definition Eclipse.Plugin
@@ -927,25 +1383,37 @@ defmodule Eclipse.Plugin do
     # added since the last def claimed.
     # Phase 6.1 — cancel_on accumulator parallel to :eclipse_match/
     # :eclipse_then/:eclipse_then_maybe (D-05).
+    # Phase 6.3 — eclipse_on_cancelled added in lockstep (D-16).
+    # eclipse_on_cancelled_default does NOT participate — it's module-wide,
+    # not per-def, so it has no claim-counter.
     claimed =
       Module.get_attribute(env.module, :eclipse_decorator_claimed) ||
-        %{eclipse_match: 0, eclipse_then: 0, eclipse_then_maybe: 0, eclipse_cancel_on: 0}
+        %{
+          eclipse_match: 0,
+          eclipse_then: 0,
+          eclipse_then_maybe: 0,
+          eclipse_cancel_on: 0,
+          eclipse_on_cancelled: 0
+        }
 
     raw_match = Module.get_attribute(env.module, :eclipse_match) || []
     raw_then = Module.get_attribute(env.module, :eclipse_then) || []
     raw_then_maybe = Module.get_attribute(env.module, :eclipse_then_maybe) || []
     raw_cancel_on = Module.get_attribute(env.module, :eclipse_cancel_on) || []
+    raw_on_cancelled = Module.get_attribute(env.module, :eclipse_on_cancelled) || []
 
     new_match_count = length(raw_match)
     new_then_count = length(raw_then)
     new_then_maybe_count = length(raw_then_maybe)
     new_cancel_on_count = length(raw_cancel_on)
+    new_on_cancelled_count = length(raw_on_cancelled)
 
     pending =
       new_match_count - claimed.eclipse_match +
         (new_then_count - claimed.eclipse_then) +
         (new_then_maybe_count - claimed.eclipse_then_maybe) +
-        (new_cancel_on_count - claimed.eclipse_cancel_on)
+        (new_cancel_on_count - claimed.eclipse_cancel_on) +
+        (new_on_cancelled_count - claimed.eclipse_on_cancelled)
 
     if pending > 0 do
       Module.put_attribute(
@@ -958,7 +1426,8 @@ defmodule Eclipse.Plugin do
         eclipse_match: new_match_count,
         eclipse_then: new_then_count,
         eclipse_then_maybe: new_then_maybe_count,
-        eclipse_cancel_on: new_cancel_on_count
+        eclipse_cancel_on: new_cancel_on_count,
+        eclipse_on_cancelled: new_on_cancelled_count
       })
     end
 
@@ -986,6 +1455,36 @@ defmodule Eclipse.Plugin do
     # def-line range. cancel_on entries are NOT added to `tagged` — they are
     # chain-level metadata, not in-chain steps.
     raw_cancel_on = Enum.reverse(Module.get_attribute(env.module, :eclipse_cancel_on) || [])
+
+    # Phase 6.3 — oc_on_cancelled per-def entries. Each entry has the shape
+    # `{[{reason_pattern_ast, body_ast}, ...], line}` emitted by the macro.
+    raw_on_cancelled = Enum.reverse(Module.get_attribute(env.module, :eclipse_on_cancelled) || [])
+
+    # Phase 6.3 — oc_on_cancelled_default module-level entries. Exactly one
+    # is permitted; __before_compile__ enforces this with a size-check below.
+    raw_on_cancelled_default =
+      Enum.reverse(Module.get_attribute(env.module, :eclipse_on_cancelled_default) || [])
+
+    # D-05/D-11 — reject two or more oc_on_cancelled_default blocks in the same
+    # module. Both entries are preserved by the accumulate: true attribute, so we
+    # can cite the FIRST block's line in the error (the accumulator reversal above
+    # puts entries in source order, so raw_on_cancelled_default[0] is the first).
+    on_cancelled_default_entry =
+      case raw_on_cancelled_default do
+        [] ->
+          nil
+
+        [single] ->
+          single
+
+        [{_clauses1, line1}, {_clauses2, line2} | _] ->
+          raise CompileError,
+            file: env.file,
+            line: env.line,
+            description:
+              "#{@on_cancelled_default_multi_block_phrase}: first block at line #{line1}, " <>
+                "duplicate at line #{line2}"
+      end
 
     raw_groups = Enum.reverse(Module.get_attribute(env.module, :eclipse_decorator_groups) || [])
 
@@ -1017,7 +1516,7 @@ defmodule Eclipse.Plugin do
     # boundary and this def's boundary attaches to ALL chains of this def —
     # the multi-chain-per-def case is rare and the cancel-pattern semantics
     # naturally apply per-chain at runtime (each chain has its own cursor).
-    cancel_on_by_def = group_cancel_on_by_def!(raw_groups, raw_cancel_on)
+    cancel_on_by_def = group_cancel_on_by_def!(raw_groups, raw_cancel_on, env)
 
     # IN-01 — surface orphan `cancel_on` declarations at compile time.
     # `cancel_on` is grouped by the def-line walk in
@@ -1048,6 +1547,35 @@ defmodule Eclipse.Plugin do
 
     chain_groups = attach_cancel_on_to_chains(chain_groups, cancel_on_by_def)
 
+    # Phase 6.3 — partition oc_on_cancelled entries by def and attach them, then
+    # attach the module-level oc_on_cancelled_default to each length-N chain.
+    on_cancelled_by_def = group_on_cancelled_by_def!(raw_groups, raw_on_cancelled, env)
+    chain_groups = attach_on_cancelled_to_chains(chain_groups, on_cancelled_by_def)
+
+    # CR-01 gap closure: surface orphan `oc_on_cancelled` declarations at compile
+    # time. Parallel to the `cancel_on` orphan block at lines 1022-1047 above.
+    # The partition value shape is `{clauses, line} | nil` (not a list), so the
+    # filter predicate is `entry != nil` rather than `entries != []`.
+    on_cancelled_orphan_defs =
+      for {def_name, entry} <- on_cancelled_by_def,
+          entry != nil,
+          def_name not in chain_def_names,
+          do: def_name
+
+    if on_cancelled_orphan_defs != [] do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "`oc_on_cancelled` declared above #{inspect(on_cancelled_orphan_defs)} but no " <>
+            "`oc_match` chain root is attached to that def in #{inspect(env.module)}. " <>
+            "`oc_on_cancelled` is chain-level metadata and requires at least one `oc_match` " <>
+            "on the same def to bind to."
+    end
+
+    chain_groups =
+      attach_on_cancelled_default_to_chains(chain_groups, on_cancelled_default_entry)
+
     # Stage 3: substitute (?&name) per pattern_registry; recompile regexes.
     chain_groups = Enum.map(chain_groups, &substitute_patterns!(&1, pattern_registry, env))
     # Also substitute (?&name) inside cancel_on patterns (Phase 6.1) and
@@ -1077,6 +1605,29 @@ defmodule Eclipse.Plugin do
     # Stage 7: emit delegate defs (id ≠ handler_fn) + __eclipse_register_chains__/0.
     delegate_defs = build_delegate_defs(chain_groups)
     register_calls = build_register_calls(chain_groups)
+
+    # Phase 6.3 — build per-def and module-default handle_info clause AST lists
+    # from Plan 01's augmented chain_groups. These lists are spliced into the
+    # quote block below between the :trigger_match handler and the SPEC Req. 10
+    # no-op (D-12 per-def, D-13 + D-04 precedence for module-default).
+    #
+    # Order of operations:
+    #   1. Build a covered-set of {chain_id, reason} pairs from per-def decorators
+    #      (used to prevent duplicate heads in module-default emission — D-04).
+    #   2. Build per-def clause AST list (D-07 ordering: literal-atom first, wildcard last).
+    #   3. Build module-default clause AST list (skipping per-def covered pairs — D-04).
+    #   4. Sanity-assert no duplicate {chain_id, reason} pairs across both lists.
+    per_def_covered_set = build_per_def_covered_set(chain_groups)
+    per_def_on_cancelled_clauses = build_per_def_on_cancelled_clauses(chain_groups, env)
+
+    module_default_on_cancelled_clauses =
+      build_module_default_on_cancelled_clauses(chain_groups, per_def_covered_set, env)
+
+    assert_no_duplicate_on_cancelled_heads!(
+      per_def_on_cancelled_clauses,
+      module_default_on_cancelled_clauses,
+      env
+    )
 
     # D-02 — for each callback we inject, check whether the user's module body
     # ALREADY defined it. The `use GenServer` injection marks
@@ -1167,6 +1718,20 @@ defmodule Eclipse.Plugin do
             {:noreply, state}
         end
       end
+
+      # Phase 6.3 D-12 — per-def oc_on_cancelled clauses: one handle_info head per
+      # {chain_id, reason} pair declared above a length-N chain. Emitted in D-07
+      # order (literal-atom clauses before wildcard clause within each chain-id group).
+      # Author-written handle_info({:chain_cancelled, ...}) clauses in the module body
+      # still match BEFORE these because the handle_info_overridable_ast mechanism
+      # (lines above) puts author clauses first via source-order append (D-17 preserved).
+      unquote_splicing(per_def_on_cancelled_clauses)
+
+      # Phase 6.3 D-13 + D-04 — module-default oc_on_cancelled_default clauses: one
+      # handle_info head per {chain_id, reason} pair NOT already covered by a per-def
+      # clause for that chain. Only emitted for length-N chains (D-15 silent-skip for
+      # length-1). Per-def coverage takes precedence; the default fills remaining gaps.
+      unquote_splicing(module_default_on_cancelled_clauses)
 
       # Phase 6.1 Req. 10 — default no-op for :chain_cancelled; author-defined
       # clauses in the module body match first per D-02.
@@ -1628,10 +2193,10 @@ defmodule Eclipse.Plugin do
   # multi-chain-per-def case is rare and the cancel-pattern semantics
   # naturally apply per-chain at runtime.)
   @doc false
-  defp group_cancel_on_by_def!(raw_groups, raw_cancel_on) do
+  defp group_cancel_on_by_def!(raw_groups, raw_cancel_on, env) do
     sorted_cancels = Enum.sort_by(raw_cancel_on, fn {_spec, _flags, line} -> line end)
 
-    {by_def, _remaining, _prev_line} =
+    {by_def, leftover, _prev_line} =
       Enum.reduce(
         raw_groups,
         {%{}, sorted_cancels, 0},
@@ -1645,6 +2210,27 @@ defmodule Eclipse.Plugin do
           {Map.put(acc, def_name, entries), rest, def_line}
         end
       )
+
+    # WR-04 fix: surface `cancel_on` declarations that fall lexically BELOW the
+    # last chain def in the module. The reduce above only attaches entries
+    # whose line falls in `[prev_def_line, def_line)`; any entry whose line is
+    # greater than the LAST def_line ends up in `leftover` and was previously
+    # discarded (bound to `_remaining`). The downstream orphan-detection block
+    # iterates `cancel_on_by_def` — so entries that never made it into the map
+    # were invisible to it, producing a silent no-op. Raise CompileError
+    # citing the orphan decorator's own line so the author sees a targeted
+    # diagnostic pointing at the misplaced declaration.
+    if leftover != [] do
+      {_spec, _flags, line} = hd(leftover)
+
+      raise CompileError,
+        file: env.file,
+        line: line,
+        description:
+          "`cancel_on` declared at line #{line} is not attached to any chain def " <>
+            "in #{inspect(env.module)} — decorators must appear ABOVE the `def` they " <>
+            "handle. Move the `cancel_on` block above the chain it should bind to."
+    end
 
     by_def
   end
@@ -1670,6 +2256,478 @@ defmodule Eclipse.Plugin do
       entries = Map.get(cancel_on_by_def, chain.def_name, [])
       Map.put(chain, :cancel_on, entries)
     end)
+  end
+
+  # Phase 6.3 — group oc_on_cancelled entries by def. Parallels
+  # group_cancel_on_by_def!/2 with two differences:
+  #   1. Entry shape is `{parsed_clauses, line}` — not a `{spec, flags, line}` triple.
+  #   2. D-10: more than one entry per def raises CompileError citing BOTH lines.
+  #
+  # Returns `%{def_name => {clauses, line} | nil}` — nil when no decorator above
+  # that def.
+  @doc false
+  defp group_on_cancelled_by_def!(raw_groups, raw_on_cancelled, env) do
+    sorted_entries = Enum.sort_by(raw_on_cancelled, fn {_clauses, line} -> line end)
+
+    {by_def, leftover, _prev_line} =
+      Enum.reduce(
+        raw_groups,
+        {%{}, sorted_entries, 0},
+        fn {def_name, _def_arity, def_line}, {acc, remaining, prev_line} ->
+          {for_def, rest} =
+            Enum.split_while(remaining, fn {_clauses, line} ->
+              line >= prev_line and line < def_line
+            end)
+
+          entry =
+            case for_def do
+              [] ->
+                nil
+
+              [single] ->
+                single
+
+              [{_clauses1, line1}, {_clauses2, line2} | _] ->
+                raise CompileError,
+                  file: env.file,
+                  line: env.line,
+                  description:
+                    "#{@on_cancelled_multi_block_phrase}: first block at line #{line1}, " <>
+                      "duplicate at line #{line2} (above def #{inspect(def_name)})"
+            end
+
+          {Map.put(acc, def_name, entry), rest, def_line}
+        end
+      )
+
+    # WR-04 fix: surface `oc_on_cancelled` declarations that fall lexically
+    # BELOW the last chain def in the module. The reduce above only attaches
+    # entries whose line falls in `[prev_def_line, def_line)`; any entry whose
+    # line is greater than the LAST def_line ends up in `leftover` and was
+    # previously discarded (bound to `_remaining`). The downstream
+    # orphan-detection block at lines ~1525-1540 only iterates entries that
+    # successfully attached to a def_name in `on_cancelled_by_def` — so
+    # entries that never made it into the map were invisible to it. The
+    # silently-dropped clause then never installs a `handle_info`, and SPEC
+    # Req. 10 default no-op absorbs the cancel at runtime — making the bug
+    # invisible. Raise CompileError citing the orphan decorator's own line so
+    # the author sees a targeted diagnostic pointing at the misplaced block.
+    # Mirrors the symmetric fix in group_cancel_on_by_def!/3.
+    if leftover != [] do
+      {_clauses, line} = hd(leftover)
+
+      raise CompileError,
+        file: env.file,
+        line: line,
+        description:
+          "`oc_on_cancelled` declared at line #{line} is not attached to any chain def " <>
+            "in #{inspect(env.module)} — decorators must appear ABOVE the `def` they " <>
+            "handle. Move the `oc_on_cancelled` block above the chain it should handle."
+    end
+
+    by_def
+  end
+
+  # Augment each chain_group map with an `:on_cancelled` field carrying the
+  # parsed clauses for that chain's def (or nil when no decorator above this def).
+  defp attach_on_cancelled_to_chains(chain_groups, on_cancelled_by_def) do
+    Enum.map(chain_groups, fn chain ->
+      entry = Map.get(on_cancelled_by_def, chain.def_name, nil)
+      Map.put(chain, :on_cancelled, entry)
+    end)
+  end
+
+  # Augment each length-N chain_group map with an `:on_cancelled_default` field
+  # carrying the module-level fallback entry. Length-1 chains receive nil (D-15
+  # silent-skip — the SPEC Req. 10 no-op covers them; the default only makes
+  # sense where a cursor exists and can be cancelled).
+  defp attach_on_cancelled_default_to_chains(chain_groups, on_cancelled_default_entry) do
+    Enum.map(chain_groups, fn chain ->
+      entry =
+        if chain.step_count > 1 do
+          on_cancelled_default_entry
+        else
+          nil
+        end
+
+      Map.put(chain, :on_cancelled_default, entry)
+    end)
+  end
+
+  # ---------------------------------------------------------------------------
+  # Phase 6.3 — AST-builder helpers for __before_compile__/1 handle_info splice.
+  #
+  # These helpers turn Plan 01's parsed chain.on_cancelled / chain.on_cancelled_default
+  # fields into def AST nodes that can be spliced into the quote block via
+  # unquote_splicing/1 (D-12 per-def, D-13 module-default).
+  # ---------------------------------------------------------------------------
+
+  # Classify a reason_pattern_ast as literal or wildcard.
+  # Returns {:literal, atom} for SPEC-locked literal atoms, {:wildcard, :_}
+  # for underscore, or {:wildcard, var_name} for bound-variable wildcards.
+  # Used by BOTH covered-set builder AND clause builder so classification stays
+  # in lockstep — any drift would cause duplicate or missing head emission.
+  defp classify_reason_pattern(ast) do
+    case ast do
+      # Underscore wildcard: {:_, meta, context}
+      {:_, _meta, _ctx} ->
+        {:wildcard, :_}
+
+      # Variable-name wildcard (bound variable, not in SPEC-locked set).
+      # validate_on_cancelled_head!/2 already rejected any atom in @spec_locked_reasons
+      # as a variable name, so this branch is always a true wildcard variable.
+      {var_name, _meta, ctx} when is_atom(var_name) and is_atom(ctx) ->
+        {:wildcard, var_name}
+
+      # Literal atom — must be a SPEC-locked reason (Plan 01 validates this).
+      atom when is_atom(atom) ->
+        {:literal, atom}
+
+      # IN-07 fix: defensive catch-all. Three call sites depend on this helper
+      # (build_per_def_covered_set/1, sort_clauses_literal_first/1,
+      # assert_no_duplicate_on_cancelled_heads!/3). If
+      # validate_on_cancelled_head!/2 is ever extended to admit a new shape
+      # (e.g. tuple patterns for a future SPEC) and the new shape reaches this
+      # helper before the three cases above are updated, the resulting
+      # CaseClauseError would surface as a confusing macro-stage crash. Convert
+      # the silent gap into a visible CompileError that points the next
+      # implementer at the right place to update.
+      other ->
+        raise CompileError,
+          description:
+            "[internal] classify_reason_pattern/1 received unexpected AST shape: " <>
+              "#{inspect(other)}. validate_on_cancelled_head!/2 should have rejected " <>
+              "this input. If you added a new accepted clause-head shape, extend " <>
+              "classify_reason_pattern/1 to handle it too. File a bug if you did not."
+    end
+  end
+
+  # Build a MapSet of {chain_id, reason_token} pairs from per-def oc_on_cancelled
+  # decorators. Used by build_module_default_on_cancelled_clauses/3 to avoid
+  # emitting duplicate handle_info heads (D-04 precedence enforcement).
+  #
+  # Wildcard clauses contribute {chain_id, :__wildcard__} — a sentinel meaning
+  # "this chain has a per-def wildcard; no module-default clause should emit for
+  # ANY reason on this chain" (a wildcard already covers all three SPEC reasons).
+  defp build_per_def_covered_set(chain_groups) do
+    Enum.reduce(chain_groups, MapSet.new(), fn chain, acc ->
+      case chain.on_cancelled do
+        nil ->
+          acc
+
+        {clauses, _line} ->
+          Enum.reduce(clauses, acc, fn {reason_ast, _body_ast}, inner_acc ->
+            token =
+              case classify_reason_pattern(reason_ast) do
+                {:literal, atom} -> atom
+                {:wildcard, _} -> :__wildcard__
+              end
+
+            MapSet.put(inner_acc, {chain.id, token})
+          end)
+      end
+    end)
+  end
+
+  # Sort clauses so literal-atom clauses come first (in source order) and the
+  # wildcard clause (if any) is last (D-07). At most one wildcard per block
+  # is guaranteed by parse_on_cancelled_clauses!/2's WR-05 duplicate-clause
+  # check, which collapses both `_` and any bound-variable wildcard to a
+  # single `:__wildcard__` token and raises CompileError on repeats. Likewise
+  # no SPEC-locked atom can appear twice — so the sorted list contains zero
+  # or one wildcard at the tail, and `Enum.split_with/2` partitions cleanly.
+  defp sort_clauses_literal_first(clauses) do
+    {literals, wildcards} =
+      Enum.split_with(clauses, fn {reason_ast, _body} ->
+        match?({:literal, _}, classify_reason_pattern(reason_ast))
+      end)
+
+    literals ++ wildcards
+  end
+
+  # WR-02 / 06.3-HUMAN-UAT Test 1 gap closure (and WR-01 follow-up for the
+  # parallel `state` shape). When the user writes
+  # `oc_on_cancelled do reason -> body end` and `body` does NOT reference the
+  # bound `reason` variable, the macro-emitted `handle_info/2` clause would
+  # otherwise emit `warning: variable "reason" is unused` and fail
+  # `mix compile --warnings-as-errors --force`. Wrap the body with
+  # `_ = unquote(reason_ast); unquote(body_ast)` to suppress the warning
+  # while preserving D-08 var-name preservation — the def head pattern
+  # continues to bind the user's chosen name, and `_ = reason` is a no-op
+  # pattern match against an already-bound value (no runtime cost, no
+  # rebinding, no shadowing).
+  #
+  # The reason wrap is applied ONLY when `reason_ast` is a bare non-underscore-
+  # prefixed variable AST node (`{var_name, _meta, ctx}` with `var_name`
+  # an atom, not `:_`, not `_<name>`-prefixed, and `ctx` an atom or nil).
+  # Literal-atom reason patterns (`:cancel_on`, `:absolute_timeout`,
+  # `:idle_timeout`), the underscore wildcard `_`, and underscore-prefixed
+  # names (`_reason`) flow through unchanged — none of those forms warn
+  # when unused, so wrapping would be dead code.
+  #
+  # By the time `reason_ast` reaches this helper, the validator
+  # (`validate_on_cancelled_head!/2`) has already rejected bare variables
+  # whose name collides with `@spec_locked_reasons`, so this helper does
+  # not need to re-check that list.
+  #
+  # WR-01 follow-up: the emitted `def handle_info(..., var!(state))` head
+  # ALSO unhygienically binds `state`. If the user's body references neither
+  # `reason` nor `state` (e.g. `:cancel_on -> :ok`), the compiler emits
+  # `warning: variable "state" is unused` from the unhygienic binding and
+  # fails `--warnings-as-errors` for the same reason. We unconditionally
+  # prepend `_ = var!(state)` here — it is a cheap no-op when the body
+  # already uses state, and suppresses the warning when it does not.
+  # Unlike the reason wrap, the state wrap has no "should this be applied?"
+  # branch: `state` is ALWAYS bound by the def head (the wrap site is
+  # outside the user's control), so the suppression must always run.
+  defp wrap_unused_reason_ast(reason_ast, body_ast) do
+    body_with_state_wrap =
+      quote do
+        _ = var!(state)
+        unquote(body_ast)
+      end
+
+    case reason_ast do
+      # IN-05 fix: dropped redundant `or is_nil(ctx)` — `nil` is already an
+      # atom in Erlang/Elixir (`is_atom(nil) == true`), so the original
+      # guard `(is_atom(ctx) or is_nil(ctx))` had identical semantics to
+      # `is_atom(ctx)` alone. In the variable-AST shape `{name, meta, context}`,
+      # `context` is always an atom (module alias) or nil; no other shape
+      # reaches this helper (the bare-variable wildcard branch above
+      # already classifies anything else as not-a-bare-variable). Matches
+      # the style used in validate_on_cancelled_head!/2 to prevent style
+      # drift between the two writers of this same predicate.
+      {var_name, _meta, ctx}
+      when is_atom(var_name) and is_atom(ctx) and var_name != :_ ->
+        if String.starts_with?(Atom.to_string(var_name), "_") do
+          body_with_state_wrap
+        else
+          quote do
+            _ = unquote(reason_ast)
+            unquote(body_with_state_wrap)
+          end
+        end
+
+      _ ->
+        body_with_state_wrap
+    end
+  end
+
+  # Build the per-def handle_info clause AST list. For each chain where
+  # chain.on_cancelled is non-nil (and chain.step_count > 1 — D-15 guard),
+  # emit one quoted def handle_info({:chain_cancelled, chain_id, reason_pattern},
+  # state) do {:noreply, body} end per clause in D-07 order.
+  defp build_per_def_on_cancelled_clauses(chain_groups, env) do
+    Enum.flat_map(chain_groups, fn chain ->
+      case chain.on_cancelled do
+        nil ->
+          []
+
+        {clauses, _line} ->
+          # Defensive: Plan 01's validate_chain!/2 already raised for length-1 +
+          # per-def. If this branch fires it means the validator drifted — surface
+          # it at compile time rather than silently emitting a bad clause.
+          if chain.step_count <= 1 do
+            raise CompileError,
+              file: env.file,
+              line: env.line,
+              description:
+                "[should never happen] per-def oc_on_cancelled on length-1 chain " <>
+                  "#{inspect(chain.id)} reached clause emission — validate_chain!/2 " <>
+                  "should have raised earlier. File a bug."
+          end
+
+          sorted = sort_clauses_literal_first(clauses)
+          chain_id = chain.id
+
+          Enum.map(sorted, fn {reason_ast, body_ast} ->
+            # D-08 / hygiene: var!(state) creates an unhygienic `state` binding in
+            # the def head so the user's body_ast (captured at macro invocation time
+            # in the user's module context) can reference `state` without a hygiene
+            # mismatch. A plain `state` in a quote block creates a context-unique
+            # hygienic variable invisible to the unquoted body_ast.
+            #
+            # WR-02 fix: wrap_unused_reason_ast/2 prepends `_ = reason` to the body
+            # when reason_ast is a bare variable so the def head's `unquote(reason_ast)`
+            # binding counts as used (suppresses --warnings-as-errors false positive).
+            # Non-bare-variable shapes pass through unchanged.
+            wrapped_body_ast = wrap_unused_reason_ast(reason_ast, body_ast)
+
+            quote do
+              def handle_info(
+                    {:chain_cancelled, unquote(chain_id), unquote(reason_ast)},
+                    var!(state)
+                  ) do
+                {:noreply, unquote(wrapped_body_ast)}
+              end
+            end
+          end)
+      end
+    end)
+  end
+
+  # Build the module-default handle_info clause AST list. For each chain where
+  # chain.on_cancelled_default is non-nil AND chain.step_count > 1 (length-N),
+  # emit one quoted def per clause NOT already covered by a per-def head.
+  #
+  # D-04 precedence enforcement:
+  #   - If {chain.id, :__wildcard__} ∈ per_def_covered_set → skip entire chain
+  #     (per-def wildcard covers all three reasons; module-default would be dead).
+  #   - If {chain.id, atom} ∈ per_def_covered_set and clause is literal atom →
+  #     skip that specific clause (per-def covers this {chain_id, reason} pair).
+  #   - Wildcard module-default clause: emit even when some literals are covered,
+  #     because the wildcard fills the uncovered reasons.
+  defp build_module_default_on_cancelled_clauses(chain_groups, per_def_covered_set, env) do
+    Enum.flat_map(chain_groups, fn chain ->
+      case chain.on_cancelled_default do
+        nil ->
+          []
+
+        {clauses, _line} ->
+          # Defensive: attach_on_cancelled_default_to_chains/2 already filters
+          # length-1, but assert here too so any future drift surfaces at compile time.
+          if chain.step_count <= 1 do
+            raise CompileError,
+              file: env.file,
+              line: env.line,
+              description:
+                "[should never happen] module-default oc_on_cancelled_default on " <>
+                  "length-1 chain #{inspect(chain.id)} reached clause emission — " <>
+                  "attach_on_cancelled_default_to_chains/2 should have filtered it. " <>
+                  "File a bug."
+          end
+
+          # If per-def has a wildcard for this chain, skip entire module-default
+          # (the wildcard already covers every reason — module-default would be dead).
+          if MapSet.member?(per_def_covered_set, {chain.id, :__wildcard__}) do
+            []
+          else
+            sorted = sort_clauses_literal_first(clauses)
+            chain_id = chain.id
+
+            Enum.flat_map(sorted, fn {reason_ast, body_ast} ->
+              classification = classify_reason_pattern(reason_ast)
+
+              skip? =
+                case classification do
+                  {:literal, atom} ->
+                    # Skip if per-def already covers this specific {chain_id, reason}.
+                    MapSet.member?(per_def_covered_set, {chain_id, atom})
+
+                  {:wildcard, _} ->
+                    # Module-default wildcard: emit even when some literals are
+                    # covered — it fills the gaps left by partial per-def coverage.
+                    false
+                end
+
+              if skip? do
+                []
+              else
+                # WR-02 fix: same body-wrap as build_per_def_on_cancelled_clauses/2.
+                # Shared helper ensures the two emission sites cannot drift.
+                wrapped_body_ast = wrap_unused_reason_ast(reason_ast, body_ast)
+
+                [
+                  # D-08 / hygiene: var!(state) creates an unhygienic `state` binding
+                  # so the user's body_ast references `state` in the same scope as
+                  # the def head (same fix as build_per_def_on_cancelled_clauses/2).
+                  quote do
+                    def handle_info(
+                          {:chain_cancelled, unquote(chain_id), unquote(reason_ast)},
+                          var!(state)
+                        ) do
+                      {:noreply, unquote(wrapped_body_ast)}
+                    end
+                  end
+                ]
+              end
+            end)
+          end
+      end
+    end)
+  end
+
+  # Sanity assert (T-06.3-04 mitigation): verify no two emitted handle_info heads
+  # have the same {chain_id, reason_token} pattern. Duplicate heads compile fine but
+  # produce "this clause cannot match" warnings and hide precedence bugs. Raise a
+  # CompileError naming the offending pair so authors see a clear message rather than
+  # an Elixir compiler warning that may be silently ignored.
+  defp assert_no_duplicate_on_cancelled_heads!(per_def_clauses, module_default_clauses, env) do
+    input_clauses = per_def_clauses ++ module_default_clauses
+
+    all_tokens =
+      Enum.map(input_clauses, fn clause_ast ->
+        # Extract chain_id and reason_token from the emitted def head AST.
+        # The quote in the builders produces:
+        #   {:def, meta, [{:handle_info, _,
+        #     [{:{}, _, [:chain_cancelled, chain_id, reason_ast]}, {:state, _, _}]}, _body]}
+        case clause_ast do
+          {:def, _meta,
+           [
+             {:handle_info, _, [{:{}, _, [:chain_cancelled, chain_id, reason_ast]}, _state]},
+             _body
+           ]} ->
+            token =
+              case classify_reason_pattern(reason_ast) do
+                {:literal, atom} -> atom
+                {:wildcard, _} -> :__wildcard__
+              end
+
+            {chain_id, token}
+
+          _ ->
+            nil
+        end
+      end)
+
+    # IN-04 fix: detect AST-shape drift. Previously, a clause whose emit
+    # shape no longer matched the destructure returned nil and was silently
+    # dropped via Enum.reject(&is_nil/1). That degraded this safety net to a
+    # no-op when the emitter shape changed, defeating the T-06.3-04
+    # mitigation this assertion was added to provide. Convert silent
+    # degradation to visible failure: if any clause failed to destructure,
+    # raise CompileError with the offending AST so a future refactor that
+    # reshapes the def head surfaces immediately rather than silently
+    # disabling duplicate detection.
+    nil_count = Enum.count(all_tokens, &is_nil/1)
+
+    if nil_count > 0 do
+      offending =
+        input_clauses
+        |> Enum.zip(all_tokens)
+        |> Enum.find(fn {_clause, token} -> is_nil(token) end)
+        |> elem(0)
+
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "[internal] assert_no_duplicate_on_cancelled_heads!/3 cannot destructure " <>
+            "emitted clause AST; the emitter shape changed and this safety net " <>
+            "no longer matches. Update the pattern in plugin.ex. " <>
+            "Offending AST: #{inspect(offending, limit: :infinity)}"
+    end
+
+    dupes =
+      all_tokens
+      |> Enum.frequencies()
+      |> Enum.filter(fn {_pair, count} -> count > 1 end)
+      |> Enum.map(fn {pair, _count} -> pair end)
+
+    if dupes != [] do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "duplicate handle_info({:chain_cancelled, ...}) heads for " <>
+            "#{inspect(dupes)}. If you wrote duplicate clauses in an " <>
+            "oc_on_cancelled or oc_on_cancelled_default block, remove the duplicates. " <>
+            "If you did NOT write duplicate clauses, this is a precedence-logic bug in " <>
+            "Eclipse — file a bug. (Note: the parser already rejects within-block " <>
+            "duplicates with a user-facing message; this assertion only fires when " <>
+            "the emitter's precedence logic between per-def and module-default heads " <>
+            "drifts.)"
+    end
   end
 
   # Phase 6.1 — fixed-point (?&name) substitution for cancel_on patterns,
@@ -1777,6 +2835,23 @@ defmodule Eclipse.Plugin do
             "has a cancel_on decorator but only one step. Add an `oc_then` step to " <>
             "materialize a cursor, or declare a separate length-1 chain on the cancel " <>
             "line if only side-effects are needed."
+    end
+
+    # Phase 6.3 D-15 — oc_on_cancelled on a length-1 chain is a compile error.
+    # There is no cursor on a length-1 chain; the :chain_cancelled message cannot
+    # be emitted for it. The per-def decorator requires at least one oc_then step
+    # to materialize a cursor. Note: oc_on_cancelled_default on a length-1 chain
+    # is silently skipped (attach_on_cancelled_default_to_chains/2 filters there).
+    chain_on_cancelled = Map.get(chain, :on_cancelled, nil)
+
+    if chain_on_cancelled != nil and chain.step_count == 1 do
+      raise CompileError,
+        file: env.file,
+        line: env.line,
+        description:
+          "#{@on_cancelled_length_n_required_phrase}: chain #{inspect(chain.def_name)} " <>
+            "has an oc_on_cancelled decorator but only one step. Add an `oc_then` step to " <>
+            "materialize a cursor, or remove the `oc_on_cancelled` block."
     end
 
     # Effect on terminator only — Req. 4
