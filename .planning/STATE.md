@@ -2,15 +2,16 @@
 gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
-status: completed
-last_updated: "2026-05-26T15:55:35.300Z"
-last_activity: 2026-05-26 -- Phase 06.3 marked complete
+status: ready_to_plan
+last_updated: 2026-05-29T00:00:00.000Z
+last_activity: 2026-05-28 -- Plan 06.4-09 complete (SUMMARY.md backfilled + committed; 8 SPEC §Constraints commits; 15/15 SPEC §AC pass)
 progress:
-  total_phases: 10
-  completed_phases: 1
-  total_plans: 5
-  completed_plans: 5
-  percent: 10
+  total_phases: 15
+  completed_phases: 11
+  total_plans: 0
+  completed_plans: 0
+  percent: 73
+stopped_at: Phase 06.4 complete (10/9) — ready to discuss Phase 7
 ---
 
 # Project State
@@ -18,16 +19,16 @@ progress:
 ## Project Reference
 
 **Core value:** A reliable, extensible proxy with a plugin architecture that enables game automation without being limited by client-side performance or language constraints.
-**Current focus:** Phase 06.3 — chain-cancellation-handler-decorator-inserted-proposed
+**Current focus:** Phase 7 — events, timers & hot reload
 
 ## Current Position
 
-Phase: 06.3 — COMPLETE
-Plan: 2 of 5
-Status: Phase 06.3 complete
-Last activity: 2026-05-26 -- Phase 06.3 marked complete
+Phase: 7
+Plan: Not started
+Status: Ready to plan
+Last activity: 2026-05-28
 
-Progress: [██████████] 100%
+Progress: [███████░░░] 73% (11 of 15 phases complete — Phase 7 not yet planned)
 
 ## Completed Phases
 
@@ -41,6 +42,9 @@ Progress: [██████████] 100%
 | 05 | Stream Processing Pipelines (incl. 5.1 fan-out, 5.2 middleware/trigger registry, 5.3 correctness defects) | 5 |
 | 06 | Triggers, Aliases & Pattern Matching | 8 |
 | 06.1 | Long-running chain controls (cancel_on + timeout: + idle_timeout:) | 8 |
+| 06.2 | Trigger enable/disable + one-shot effects | 6 |
+| 06.3 | Chain cancellation handler decorator | 5 |
+| 06.4 | Back-compat audit and removal | 9 |
 
 ## Accumulated Context
 
@@ -77,7 +81,7 @@ Progress: [██████████] 100%
 
 ### Pending Todos
 
-- [Audit past phases for unnecessary back-compat code](todos/pending/2026-05-01-audit-past-phases-for-unnecessary-back-compat-code.md) — area: planning. Per the no-backcompat-through-milestone-1 assumption, audit Phases 1–5.3 for shims, dual-shape APIs, polymorphic helpers, deprecated branches, transitional struct fields, and legacy test fixtures; rip out or document. Recommended scheduling: decimal phase 6.x after Phase 6 lands, before Phase 7 begins.
+None — the back-compat audit todo was delivered as Phase 06.4 (PR #25, merged 2026-05-28).
 
 ### Blockers/Concerns
 
