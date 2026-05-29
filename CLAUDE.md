@@ -180,6 +180,47 @@ Examples: `oc_then` (vs `Kernel.then/2`), `oc_match`, `oc_send`, `oc_apply`, `oc
 Architecture not yet mapped. Follow existing patterns found in the codebase.
 <!-- GSD:architecture-end -->
 
+## Invariants (load-bearing — verify before changing)
+
+Non-obvious constraints surfaced from the code. Each "looks safe to change but isn't" —
+read the reason before touching. Where an invariant can be a failing test, prefer that
+form (e.g. `test/eclipse/teardown_grep_test.exs`); the notes below index the rest.
+
+### Concurrency & process model
+- The per-segment middleware/trigger chain runs **in the `Eclipse.ConnectionHandler` process** — no GenServer hop on the hot path; `conn_pid = self()` at the dispatcher call site. Adding a `GenServer.call` into this path stalls every connection.
+- A chain stage that escapes `try/rescue` (e.g. `Process.exit(self(), :normal)`) must be caught by `catch kind, reason` or it kills the connection. `:gag` is a flag, never an early halt — the runner uses `Enum.reduce/3` over all stages and is gag-blind; `Segment.gagged?/1` is the only forward gate.
+- A single pid can hold two monitors (owner + conn). The BEAM delivers two separate `:DOWN` messages, so the `:DOWN` handler uses two independent `if` ref-checks, not a `cond`.
+- Supervision order: `PluginManager` must start **before** `TriggerDispatcher` — the dispatcher wires `PluginManager` as the ETS heir of the trigger tables in `handle_continue(:create_tables, _)`.
+
+### ETS layout & ordering
+- `register_chain` must write the chain **skeleton to ETS before the bucket marker**. Connection processes read markers without a GenServer hop; marker-first ordering opens a "skeleton == nil → chain start lost" race.
+- The 3-slot `:ets.update_element/3` (step_index, ctx, idle_slot) in cursor advance is **atomic and load-bearing** for the Req. 11 race contract — do not split into two calls.
+- `match_delete_with_timer_cancel/2` is the **only** supported bulk cursor-delete path; raw `:ets.match_delete` leaks armed timer refs.
+- The cursor walk must skip cursors whose chain `:direction` ≠ the segment `:source` — the conn-keyed index mixes both directions; without the guard a client segment can advance/cancel a server cursor.
+- The trigger bucket walk matches each row against the **original** segment, not the accumulated one — so `:gag` vs `:replace` order is unobservable ("any `:gag` wins").
+
+### Timers & cancellation
+- Chain timers are sent to the registered **name** `Eclipse.Middleware.TriggerDispatcher` (atom destination), not a pid — so ghost timers after a dispatcher restart are silently dropped. Do not "fix" this by switching to a pid.
+- Only `:cancel_on`, `:absolute_timeout`, `:idle_timeout` emit `{:chain_cancelled, ...}` (SPEC Req. 9). The other five cursor-delete paths (natural completion, conn/owner `:DOWN`, unregister sweep, prompt-flush) are intentionally silent.
+
+### Trigger registration semantics
+- Imperative `register/1` triggers and all lifecycle state (`enabled`, `original_effect`) are **lost on dispatcher restart**; only declarative `oc_match` chains re-register (via each plugin's `eclipse_init/1`). Plugins needing durability must re-apply imperatively in `eclipse_init/1`.
+- Imperative callers must keep `{owner, id}` unique across **both** `register/1` and `register_chain/1` — the namespaces are not mutually exclusive, and `unregister/2` returns whichever it finds first, orphaning the other.
+
+### Security / trust boundaries
+- `String.to_atom/1` on regex named-capture keys is safe **only** because capture names come from trusted compile-time plugin source. Building regexes from MUD / GMCP / config input risks unbounded atom-table growth (VM crash).
+- Config (TOML) string keys are atomized only via `String.to_existing_atom/1` guarded by the plugin's schema allow-list — never `String.to_atom/1` on user input.
+- Client-direction GMCP parsing applies a `source: :client` override **unconditionally** — there is no path for a client-direction GMCP segment to enter the server-direction chain.
+
+### Telnet / wire protocol
+- MCCP2 zlib state must live inside the IAC FSM: bytes remaining in the same TCP packet after `SB MCCP2 SE` are already compressed, so compression activation can't be separated from parser state.
+- RFC 855 §3: literal `0xFF` (IAC) bytes inside any subneg payload must be escaped (doubled) before the wire. `escape_iac/1` runs per GMCP/subneg encode on the hot path — keep it BIF-backed, not recursive.
+
+### Macro / compile-time (`Eclipse.Plugin`)
+- The injected `require Logger` must be the **first** statement after `__eclipse_register_chains__/0` in the `__before_compile__` quote — the appended cancel/conditional clauses call `Logger.warning/1` in every plugin module.
+- Emitted cancellation `handle_info` heads bind `state` via `var!(state)`; the `_ = var!(state)` suppression must run unconditionally (the wrap site is outside the author's control). Author-defined `handle_info`/`handle_call` clauses are appended in source order so they match **ahead** of framework defaults.
+- ConnectionHandler chain-cache init registers on `:middleware_chain_changed` **first**, then self-sends a refresh, then reads the cached chain — race-free against rebuilds.
+
 <!-- GSD:workflow-start source:GSD defaults -->
 ## GSD Workflow Enforcement
 

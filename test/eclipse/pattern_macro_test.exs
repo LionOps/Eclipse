@@ -1,25 +1,19 @@
-# Phase 6 Plan 05 — STR-08 Req 7 (@pattern named-fragment substitution).
-# Wave 0 RED scaffold (Plan 01) un-skipped now that Plan 05 has landed the
-# @pattern macro with fixed-point string-substitution on raw regex source
-# pre-Regex.compile!/2.
+# STR-08 Req 7 (@pattern named-fragment substitution).
+# The @pattern macro does fixed-point string-substitution on raw regex source
+# before Regex.compile!/2.
 #
-# 260505-itv amendment: migrated to positional-flag DSL surface.
-# effect:/direction:/@eclipse_alias keyword forms replaced with positional
-# atom flags on oc_match/oc_then/oc_then_maybe macros. New tests added for
-# all positional-flag shapes.
-#
-# 260505-itw amendment: macro entry points renamed to oc_-prefixed names
-# (oc_match / oc_then / oc_then_maybe) per the project oc-prefix DSL
-# convention.
+# Positional-flag DSL surface — direction and effect are positional atom flags
+# on oc_match/oc_then/oc_then_maybe macros (e.g.
+# `oc_match SPEC, :client, :replace, "value"`). The macro entry points use the
+# project oc-prefix DSL convention (oc_match / oc_then / oc_then_maybe).
 defmodule Eclipse.PatternMacroTest do
   use ExUnit.Case, async: false
 
   @moduletag :pattern_macro
 
-  # HI-02 — chain skeletons live in `:eclipse_chain_skeletons` ETS, not GS
-  # state. Helper returns the same `{{owner_pid, chain_id}, chain}` shape the
-  # tests' LHS patterns expect, so call sites swap `Enum.find(state.chain_skeletons, ...)`
-  # for `chain_skeleton(pid, :id)` with no LHS change.
+  # Chain skeletons live in `:eclipse_chain_skeletons` ETS, not GS state. This
+  # helper returns the `{{owner_pid, chain_id}, chain}` shape the tests' LHS
+  # patterns expect.
   defp chain_skeleton(owner_pid, chain_id) do
     case :ets.lookup(:eclipse_chain_skeletons, {owner_pid, chain_id}) do
       [{{^owner_pid, ^chain_id}, chain}] -> {{owner_pid, chain_id}, chain}
@@ -48,8 +42,8 @@ defmodule Eclipse.PatternMacroTest do
       assert function_exported?(Eclipse.TestPlugin.PatternEquiv, :on_see, 4)
       assert function_exported?(Eclipse.TestPlugin.PatternEquiv, :on_hit, 4)
 
-      # IN-08: assert the substituted regex SOURCE on the chain skeleton's
-      # first step. function_exported? alone is insufficient — a bug in
+      # Assert the substituted regex SOURCE on the chain skeleton's first
+      # step. function_exported? alone is insufficient — a bug in
       # substitute_one!/4 that left the (?&target) placeholder in place
       # would silently pass the export checks (the unresolved placeholder
       # is itself valid PCRE syntax, just referencing a nonexistent group
@@ -94,8 +88,8 @@ defmodule Eclipse.PatternMacroTest do
     end
   end
 
-  describe "@pattern compile-time validation (Pitfalls 2-4)" do
-    test "@pattern declared with regex modifiers (~r/.../i) raises CompileError (Pitfall 2 / A5)" do
+  describe "@pattern compile-time validation" do
+    test "@pattern declared with regex modifiers (~r/.../i) raises CompileError" do
       assert_raise CompileError, ~r/regex modifiers.*not supported/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.PatternModifier do
@@ -111,7 +105,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.PatternModifier)
     end
 
-    test "@pattern source containing named groups (?<name>...) raises CompileError with the L-2 message (Pitfall 4 / A6)" do
+    test "@pattern source containing named groups (?<name>...) raises CompileError" do
       assert_raise CompileError,
                    ~r/named capture groups.*Use non-capturing groups/,
                    fn ->
@@ -129,7 +123,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.PatternNamedGroup)
     end
 
-    test "@pattern substitution depth cap raises CompileError on a 9-link forward chain (Pitfall 3)" do
+    test "@pattern substitution depth cap raises CompileError on a 9-link forward chain" do
       # @pattern values MAY be raw strings (required when the value's own source
       # contains (?&name) references, since the ~r/.../ sigil compiles eagerly
       # and PCRE rejects forward references). A 9-link forward chain
@@ -168,7 +162,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.PatternCyclic)
     end
 
-    test "duplicate @pattern names within a module raise CompileError (gemini suggestion — collision detection)" do
+    test "duplicate @pattern names within a module raise CompileError (collision detection)" do
       assert_raise CompileError, ~r/declared multiple times/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.PatternDuplicate do
@@ -210,11 +204,11 @@ defmodule Eclipse.PatternMacroTest do
     end
   end
 
-  describe "BLOCKER #2 + H-1 — interleaving acceptance" do
+  describe "interleaving acceptance" do
     test "match → then_maybe → then declaration order produces chain steps in THAT order" do
       # The bare-macro line capture ensures within-group cross-kind
       # interleaving is preserved. Build the module and inspect the chain
-      # skeleton's :steps field via the dispatcher's chain_skeletons GS state.
+      # skeleton's :steps field.
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.InterleaveOrder do
         use Eclipse.Plugin, name: :interleave_order, deps: []
@@ -269,16 +263,16 @@ defmodule Eclipse.PatternMacroTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Positional-flag DSL surface (260505-itv amendment)
+  # Positional-flag DSL surface
   # ---------------------------------------------------------------------------
-  # The new decorator surface uses positional atom flags on match/then/then_maybe:
+  # The decorator surface uses positional atom flags on match/then/then_maybe:
   #
   #   match SPEC [, :server | :client] [, :gag | :replace | :conditional] [, VALUE | do BODY end]
   #   then  SPEC [, :conditional]
   #   then_maybe SPEC
   #
   # effect:/direction:/id: remain as keyword modifiers inside the SPEC tuple.
-  # @eclipse_alias retires — folded into `match SPEC, :client, ...`.
+  # Client-direction chains are declared via `oc_match SPEC, :client, ...`.
 
   describe "positional-flag DSL — :gag" do
     test "match SPEC, :gag registers a length-1 chain with effect :gag" do
@@ -510,7 +504,7 @@ defmodule Eclipse.PatternMacroTest do
     end
   end
 
-  describe "positional-flag DSL — :client forbidden on oc_then/oc_then_maybe (D-05 direction-uniform)" do
+  describe "positional-flag DSL — :client forbidden on oc_then/oc_then_maybe (direction-uniform)" do
     test "oc_then SPEC, :client raises CompileError" do
       assert_raise CompileError,
                    ~r/:client.*not valid on `oc_then`|direction.*oc_then|oc_then.*direction/,
@@ -544,23 +538,6 @@ defmodule Eclipse.PatternMacroTest do
     after
       :code.purge(Eclipse.TestPlugin.ReplaceAmbiguous)
       :code.delete(Eclipse.TestPlugin.ReplaceAmbiguous)
-    end
-  end
-
-  describe "positional-flag DSL — @eclipse_alias retirement" do
-    test "@eclipse_alias use raises CompileError pointing at oc_match {…}, :client, … migration" do
-      assert_raise CompileError, ~r/@eclipse_alias.*removed|match.*:client/, fn ->
-        Code.eval_string("""
-        defmodule Eclipse.TestPlugin.AliasRetired do
-          use Eclipse.Plugin, name: :alias_retired, deps: []
-          @eclipse_alias ~r/^kk$/
-          def alias_kk(_, _, _, state), do: {:ok, state}
-        end
-        """)
-      end
-    after
-      :code.purge(Eclipse.TestPlugin.AliasRetired)
-      :code.delete(Eclipse.TestPlugin.AliasRetired)
     end
   end
 
@@ -613,7 +590,7 @@ defmodule Eclipse.PatternMacroTest do
   end
 
   describe "length-1-only effects — :gag and {:replace, _}" do
-    test ":gag on a multi-step chain raises CompileError (keyword-form for backwards coverage)" do
+    test ":gag on a multi-step chain raises CompileError (keyword form)" do
       assert_raise CompileError, ~r/only valid on length-1 chains/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.MultiStepGag do
@@ -675,7 +652,7 @@ defmodule Eclipse.PatternMacroTest do
     test ":conditional on a multi-step chain compiles cleanly" do
       # `then SPEC, :conditional` is the positional form for declaring
       # a conditional terminator on a multi-step chain. Conditional handlers
-      # are arity-3 (no conn_pid threading per WARNING dim 7).
+      # are arity-3 (no conn_pid threading).
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.MultiStepConditional do
         use Eclipse.Plugin, name: :multi_step_conditional, deps: []
@@ -691,13 +668,13 @@ defmodule Eclipse.PatternMacroTest do
   end
 
   # ==========================================================================
-  # Phase 6.1 — cancel_on bare-macro decorator (Task 2 + Task 4a).
+  # — cancel_on bare-macro decorator.
   #
-  # Tests 1-2 verify the macro surface (compiles cleanly; rejects spec-opts);
-  # Tests 3-4 verify the chain skeleton population (Task 4a grouping into
-  # per-chain cancel_on list).
+  # The first tests verify the macro surface (compiles cleanly; rejects
+  # spec-opts); the later tests verify chain skeleton population (grouping into
+  # a per-chain cancel_on list).
   # ==========================================================================
-  describe "Phase 6.1 — cancel_on compile-time" do
+  describe "— cancel_on compile-time" do
     test "cancel_on above a length-N chain compiles (SPEC Req. 1)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnLengthN do
@@ -760,7 +737,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.CancelOnArity3)
     end
 
-    test "cancel_on populates chain.cancel_on with [%{source, pattern, modifiers}] entries (Task 4a grouping)" do
+    test "cancel_on populates chain.cancel_on with [%{source, pattern, modifiers}] entries (grouping)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnSkeleton do
         use Eclipse.Plugin, name: :cancel_on_skeleton, deps: []
@@ -896,9 +873,9 @@ defmodule Eclipse.PatternMacroTest do
   end
 
   # ==========================================================================
-  # Phase 6.1 — spec-opt key whitelist (Task 3).
+  # — spec-opt key whitelist.
   # ==========================================================================
-  describe "Phase 6.1 — spec-opt key whitelist" do
+  describe "— spec-opt key whitelist" do
     test "oc_match {SPEC, timeout: 30_000, idle_timeout: 10_000, reset_on_prompt: false} parses" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.SpecOptsAllowed do
@@ -931,9 +908,9 @@ defmodule Eclipse.PatternMacroTest do
     end
 
     test "oc_match {SPEC, timeout: :infinity} preserves :infinity verbatim in the step" do
-      # Normalization to nil happens in validate_chain!/2 (Task 4b). At Task 3
-      # the step's options keyword carries the atom :infinity verbatim, which
-      # is what oc_match's `Keyword.get(opts, :timeout)` reads.
+      # Normalization to nil happens in validate_chain!/2. Before that, the
+      # step's options keyword carries the atom :infinity verbatim, which is
+      # what oc_match's `Keyword.get(opts, :timeout)` reads.
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.SpecOptsInfinity do
         use Eclipse.Plugin, name: :spec_opts_infinity, deps: []
@@ -951,9 +928,9 @@ defmodule Eclipse.PatternMacroTest do
   end
 
   # ==========================================================================
-  # Phase 6.1 — timeout / idle_timeout compile-time (Task 4b).
+  # — timeout / idle_timeout compile-time.
   # ==========================================================================
-  describe "Phase 6.1 — timeout / idle_timeout compile-time" do
+  describe "— timeout / idle_timeout compile-time" do
     test "timeout: on a length-1 chain raises CompileError (SPEC Req. 6 / SPEC-AC line 337)" do
       assert_raise CompileError, ~r/timeout: requires length-N chain/, fn ->
         Code.eval_string("""
@@ -1072,7 +1049,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.TimeoutInfinityNorm)
     end
 
-    test "GMCP-rooted length-N chain WITHOUT explicit idle_timeout gets implicit 10_000 default (D-01)" do
+    test "GMCP-rooted length-N chain WITHOUT explicit idle_timeout gets implicit 10_000 default" do
       Code.eval_string(~S"""
       defmodule Eclipse.TestPlugin.GmcpImplicitIdleDefault do
         use Eclipse.Plugin, name: :gmcp_implicit_idle_default, deps: []
@@ -1086,7 +1063,7 @@ defmodule Eclipse.PatternMacroTest do
 
       try do
         {{^pid, :on_gv}, chain} = chain_skeleton(pid, :on_gv)
-        # :gmcp defaults reset_on_prompt: false → D-01 implicit 10_000 default.
+        # :gmcp defaults reset_on_prompt: false → implicit 10_000 default.
         assert chain.reset_on_prompt == false
         assert chain.idle_timeout == 10_000
       after
@@ -1097,7 +1074,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.GmcpImplicitIdleDefault)
     end
 
-    test ":line-rooted length-N chain with default reset_on_prompt: true skips implicit idle_timeout (D-01)" do
+    test ":line-rooted length-N chain with default reset_on_prompt: true skips implicit idle_timeout" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.LineNoImplicitIdleDefault do
         use Eclipse.Plugin, name: :line_no_implicit_idle_default, deps: []
@@ -1122,7 +1099,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.LineNoImplicitIdleDefault)
     end
 
-    test "length-N + reset_on_prompt: false + both timers :infinity raises both-disabled CompileError (D-01 new class)" do
+    test "length-N + reset_on_prompt: false + both timers :infinity raises both-disabled CompileError" do
       assert_raise CompileError,
                    ~r/opting out of prompt-flush requires at least one armed timer/,
                    fn ->
@@ -1164,8 +1141,8 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.TimerFieldsAst)
     end
 
-    test "non-first-step timeout: / idle_timeout: keys are accepted but never propagate to chain root (review amendment 5)" do
-      # Test 9: proves chain-root timer metadata is sourced ONLY from
+    test "non-first-step timeout: / idle_timeout: keys are accepted but never propagate to chain root" do
+      # Proves chain-root timer metadata is sourced ONLY from
       # first_step.timeout / first_step.idle_timeout. The oc_then's
       # `timeout: 999` is accepted by the @allowed_spec_opt_keys whitelist
       # (so validate_spec_opt_keys!/2 does not raise) but never propagates
@@ -1198,18 +1175,14 @@ defmodule Eclipse.PatternMacroTest do
   end
 
   # ==========================================================================
-  # Phase 6.2 — RED test stubs for :enabled spec-opt + :gag_once/:replace_once
-  # compile-time rejection at both surfaces + validate_chain!/2 length-1 extension.
+  # :enabled spec-opt + :gag_once/:replace_once compile-time rejection at both
+  # surfaces + validate_chain!/2 length-1 extension.
   #
-  # All describes are skipped until Plans 02-05 land the production code.
-  # Skip pattern: @tag :skip above + @describetag :skip inside.
-  #
-  # Wave 0 compilation note: CompileError tests use Code.eval_string/Code.compile_string
-  # to evaluate quoted module strings at TEST RUNTIME. The strings are just data at
-  # compile time, so NO Map.put/3 workaround is needed for this task's tests.
+  # CompileError tests use Code.eval_string/Code.compile_string to evaluate
+  # quoted module strings at TEST RUNTIME.
   # ==========================================================================
 
-  describe "Phase 6.2 — :enabled spec-opt on oc_match (Req 5)" do
+  describe "— :enabled spec-opt on oc_match (Req 5)" do
     test "oc_match {SPEC, enabled: false} — registered trigger/chain has enabled == false (SPEC row 8)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.EnabledFalseSpec do
@@ -1327,7 +1300,7 @@ defmodule Eclipse.PatternMacroTest do
       :code.delete(Eclipse.TestPlugin.EnabledPositional)
     end
 
-    test "non-root-step enabled: key silently ignored — chain materializes with enabled: true from root (Pitfall 5 + SPEC Constraints)" do
+    test "non-root-step enabled: key silently ignored — chain materializes with enabled: true from root (SPEC Constraints)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.EnabledNonRoot do
         use Eclipse.Plugin, name: :enabled_non_root, deps: []
@@ -1352,9 +1325,9 @@ defmodule Eclipse.PatternMacroTest do
     end
 
     test ":enabled as spec-opt key does NOT raise CompileError for unknown-spec-opt (Req 5 — :enabled in whitelist)" do
-      # Mirrors Phase 6.1 spec-opt whitelist test pattern: compile succeeds when key is allowed.
-      # If :enabled is NOT in @allowed_spec_opt_keys, the compile would raise with
-      # "unknown spec-opt key :enabled". Plan 02 adds it; Plan 03 un-skips this test.
+      # Mirrors the spec-opt whitelist test: compile succeeds when the key is
+      # allowed. If :enabled is NOT in @allowed_spec_opt_keys, the compile
+      # would raise with "unknown spec-opt key :enabled".
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.EnabledInWhitelist do
         use Eclipse.Plugin, name: :enabled_in_whitelist, deps: []
@@ -1370,7 +1343,7 @@ defmodule Eclipse.PatternMacroTest do
     end
   end
 
-  describe "Phase 6.2 — compile-time rejection of :gag_once / :replace_once positional flag (Req 10)" do
+  describe "— compile-time rejection of :gag_once / :replace_once positional flag (Req 10)" do
     test "oc_match SPEC, :gag_once raises CompileError containing 'gag_once' and 'Eclipse.Triggers.gag_once' (SPEC row 15)" do
       assert_raise CompileError,
                    ~r/gag_once.*Eclipse\.Triggers\.gag_once|Eclipse\.Triggers\.gag_once.*gag_once/,
@@ -1406,7 +1379,7 @@ defmodule Eclipse.PatternMacroTest do
     end
   end
 
-  describe "Phase 6.2 — compile-time rejection of :gag_once / :replace_once as spec-opt key (Req 10)" do
+  describe "— compile-time rejection of :gag_once / :replace_once as spec-opt key (Req 10)" do
     test "oc_match {SPEC, gag_once: true} raises CompileError containing 'gag_once' and 'Eclipse.Triggers.gag_once' (SPEC row 16)" do
       assert_raise CompileError,
                    ~r/gag_once.*Eclipse\.Triggers\.gag_once|Eclipse\.Triggers\.gag_once.*gag_once/,
@@ -1442,14 +1415,14 @@ defmodule Eclipse.PatternMacroTest do
     end
   end
 
-  describe "Phase 6.2 — validate_chain!/2 length-1 extension for :gag_once / :replace_once (Req 11)" do
+  describe "— validate_chain!/2 length-1 extension for :gag_once / :replace_once (Req 11)" do
     # Declarative :gag_once/:replace_once are rejected at the FLAG surface by Req 10
     # (CompileError for positional flag form). The validate_chain!/2 length-1 extension
     # is the SECONDARY guard that catches any path that bypasses the flag surface
     # (e.g. the effect field set on a chain produced via some future code path).
     #
-    # For Wave 0 RED stubs we assert:
-    # 1) That Req 10's CompileError fires for the positional form (regression anchor).
+    # These tests assert:
+    # 1) Req 10's CompileError fires for the positional form (regression anchor).
     # 2) The same length-1 phrase as existing :gag/:replace is used in any message.
     # SPEC acceptance row 19 is satisfied by both guards together.
 

@@ -1,22 +1,21 @@
 defmodule Eclipse.Middleware.Chain do
   @moduledoc """
-  Pure-function middleware chain runner (Phase 05.2 — Req. 4 + Req. 6).
+  Pure-function middleware chain runner (Req. 4 + Req. 6).
 
   Walks a list of `{module, ets_table}` stages and applies each stage's
   `process/2` to the segment in caller-supplied order. Each call is wrapped
   in `try/rescue/catch` — a raise, throw, or process exit logs `:warning`
-  and passes the **original** segment through unchanged to the next stage
-  (per CONTEXT.md D-07). The chain runs in the calling
-  `Eclipse.ConnectionHandler` process, so a misbehaving stage that bypasses
-  `try/rescue` (e.g. via `Process.exit(self(), :normal)`) MUST also be
-  caught by `catch kind, reason` or it would terminate the connection.
+  and passes the **original** segment through unchanged to the next stage.
+  The chain runs in the calling `Eclipse.ConnectionHandler` process, so a
+  misbehaving stage that bypasses `try/rescue` (e.g. via
+  `Process.exit(self(), :normal)`) MUST also be caught by `catch kind, reason`
+  or it would terminate the connection.
 
-  ## Gag-flag-not-halt (Req. 6, Pitfall 4)
+  ## Gag-flag-not-halt (Req. 6)
 
-  Phase 5/5.1 short-circuited on `:gag`. That is GONE in 5.2: `:gag` is a
-  flag in `segment.flags`, not a halt signal. Every stage runs regardless
-  of flags already set by earlier stages. The chain runner therefore uses
-  `Enum.reduce/3` — never the early-halt variant. Stages that need to act
+  `:gag` is a flag in `segment.flags`, not a halt signal. Every stage runs
+  regardless of flags already set by earlier stages. The chain runner therefore
+  uses `Enum.reduce/3` — never the early-halt variant. Stages that need to act
   on `:gag` read `Eclipse.Segment.gagged?/1`; the forward step in
   `ConnectionHandler` skips emitting bytes when the final segment is gagged.
 
@@ -24,8 +23,8 @@ defmodule Eclipse.Middleware.Chain do
 
   A buggy or malicious stage that returns a non-`%Eclipse.Segment{}` value
   is logged at `:warning` and the **original** segment is passed through
-  unchanged (T-05.2-03-02 mitigation). Downstream stages cannot be poisoned
-  by upstream contract violations.
+  unchanged. Downstream stages cannot be poisoned by upstream contract
+  violations.
 
   No GenServer state. Called directly from `Eclipse.ConnectionHandler`
   once per segment. Pure module on the critical path — same precedent as
@@ -64,7 +63,7 @@ defmodule Eclipse.Middleware.Chain do
   # catch kind, reason   is the catch-all for any uncategorised non-error.
   #
   # On any non-Segment return value, log :warning and return the original
-  # segment unchanged (T-05.2-03-02). Downstream stages cannot be poisoned.
+  # segment unchanged. Downstream stages cannot be poisoned.
   #
   # The full {mod, table} stage tuple is carried into the function so log
   # lines can include the table for debugging (a stage that crashes on a

@@ -1,12 +1,9 @@
 defmodule Eclipse.TriggerDispatcherTest do
   @moduledoc """
-  Phase 05.2 effects-matrix scaffold for **Req. 7** — the four effect modes
-  (`:none`, `:gag`, `{:replace, fn}`, `:conditional`), GMCP prefix-match
-  semantics (Pitfall 6 + REVIEW REVISION Concern #3 three-way regression),
-  conditional 50ms timeout fail-open (D-21, D-22), and multi-match
-  composition precedence (D-24).
-
-  Plan 05 Task 2 flips these from `:pending` to GREEN.
+  Effects-matrix tests for **Req. 7** — the four effect modes (`:none`,
+  `:gag`, `{:replace, fn}`, `:conditional`), GMCP prefix-match semantics
+  (the three-way regression), conditional 50ms timeout fail-open, and
+  multi-match composition precedence.
   """
   use ExUnit.Case, async: false
 
@@ -137,11 +134,10 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert_receive {:trigger_match, :r, ["world"], _seg, _conn_pid}, 100
     end
 
-    test "Phase 05.3 WR-05 — :replace closure returning non-binary logs warning + segment unchanged" do
-      # Plan 05 D-18 added a Logger.warning when {:replace, fun} returns a
-      # non-binary value (previously the silent fallthrough left authors
-      # with no debugging signal). This regression locks the new behavior:
-      # the segment is unchanged AND the warning is emitted.
+    test ":replace closure returning non-binary logs warning + segment unchanged" do
+      # When {:replace, fun} returns a non-binary value, the dispatcher logs a
+      # Logger.warning and leaves the segment unchanged. This locks both
+      # behaviors: the segment is unchanged AND the warning is emitted.
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :wr05_non_binary_replace,
@@ -170,13 +166,11 @@ defmodule Eclipse.TriggerDispatcherTest do
       :ok = Eclipse.Triggers.unregister(:wr05_non_binary_replace, self())
     end
 
-    test "HI-01 — :replace closure that raises is rescued; segment unchanged + warning logged" do
-      # Pre-fix the trigger dispatcher's apply_effect/3 for {:replace, fn}
-      # forwarded raises up through process/2, crashing the
-      # ConnectionHandler GenServer (the moduledoc claim of try/rescue was
-      # aspirational, not implemented). HI-01 adds the rescue. A user
-      # closure that raises now logs a warning and the segment passes
-      # through unchanged.
+    test ":replace closure that raises is rescued; segment unchanged + warning logged" do
+      # The trigger dispatcher's apply_effect/3 for {:replace, fn} rescues raises
+      # from the user closure rather than letting them propagate through process/2
+      # and crash the ConnectionHandler GenServer. A closure that raises logs a
+      # warning and the segment passes through unchanged.
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :hi01_raising_replace,
@@ -205,7 +199,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       :ok = Eclipse.Triggers.unregister(:hi01_raising_replace, self())
     end
 
-    test "effect: :conditional → sync GenServer.call to plugin returns {effect, state}; effect applied (D-09)" do
+    test "effect: :conditional → sync GenServer.call to plugin returns {effect, state}; effect applied" do
       Process.register(self(), :tdt_conditional_target)
 
       on_exit(fn ->
@@ -219,7 +213,7 @@ defmodule Eclipse.TriggerDispatcherTest do
         )
 
       # The plugin's macro-injected init/1 already registered its
-      # @trigger via Eclipse.Triggers.register/1 — the dispatcher knows
+      # trigger via Eclipse.Triggers.register/1 — the dispatcher knows
       # about it. Patterns: ~r/take (\d+) damage/, effect: :conditional.
 
       seg_big = line_seg("you take 100 damage")
@@ -227,11 +221,11 @@ defmodule Eclipse.TriggerDispatcherTest do
       # ReactiveConditional returns :gag for damage > 50.
       assert Eclipse.Segment.gagged?(out_big)
       assert_receive {:conditional_fired, :on_damage, 100, :gag}, 200
-      # CR-01 D-02 regression: the conditional handler must run EXACTLY ONCE per
-      # match. On the unfixed code the D-25 notify/3 cast in process/2 fires AFTER
-      # apply_effect/3 already invoked the handler synchronously — the plugin's
-      # macro-injected handle_info({:trigger_match, ...}) then runs the handler a
-      # second time and re-sends {:conditional_fired, ...} to the target.
+      # The conditional handler must run EXACTLY ONCE per match. If the notify/3
+      # cast in process/2 fired AFTER apply_effect/3 already invoked the handler
+      # synchronously, the plugin's macro-injected
+      # handle_info({:trigger_match, ...}) would run the handler a second time
+      # and re-send {:conditional_fired, ...} to the target.
       refute_receive {:conditional_fired, :on_damage, 100, :gag}, 50
 
       seg_small = line_seg("you take 5 damage")
@@ -243,13 +237,13 @@ defmodule Eclipse.TriggerDispatcherTest do
       GenServer.stop(plugin_pid)
     end
 
-    test "IN-03: conditional resolver returning {:replace, fun} — replacement applied; NO {:trigger_match, ...} notify sent (WR-04 suppression)" do
+    test "conditional resolver returning {:replace, fun} — replacement applied; NO {:trigger_match, ...} notify sent" do
       # ConditionalReplacer returns {{:replace, fn -> "REPLACED" end}, state}
       # from its handle_call({:resolve_conditional, ...}) clause.
       # Expected: segment text is mutated to "REPLACED".
       # Expected: self() receives NO {:trigger_match, :on_replace, ...} message
-      #   because :conditional triggers suppress async notification (WR-04,
-      #   wrap_resolved_effect uses notify: nil).
+      #   because :conditional triggers suppress async notification
+      #   (wrap_resolved_effect uses notify: nil).
       {:ok, plugin_pid} =
         GenServer.start_link(Eclipse.TestPlugin.ConditionalReplacer, [])
 
@@ -259,13 +253,13 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert out.raw_text == "REPLACED"
       assert out.stripped_text == "REPLACED"
 
-      # WR-04: NO notification must arrive — :conditional suppresses it.
+      # NO notification must arrive — :conditional suppresses it.
       refute_receive {:trigger_match, _, _, _, _}, 50
 
       GenServer.stop(plugin_pid)
     end
 
-    test "PR 19 third-pass BLOCKER: conditional resolver returns {:replace, non_fun} → catchall logs + fail open (no FunctionClauseError)" do
+    test "conditional resolver returns {:replace, non_fun} → catchall logs + fail open (no FunctionClauseError)" do
       # The conditional resolver returns `{{:replace, "not_a_function"}, state}`.
       # plugin.ex's auto-injected handle_call/3 accepts ANY `{{:replace, _}, _}`
       # shape without validating the second tuple element is `is_function(_, 2)`.
@@ -306,7 +300,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       GenServer.stop(plugin_pid)
     end
 
-    test "conditional resolver returns invalid shape → Logger.warning + fail open with segment unchanged (D-22)" do
+    test "conditional resolver returns invalid shape → Logger.warning + fail open with segment unchanged" do
       # BadShapeConditional returns `:not_an_effect_tuple` instead of {effect, state}.
       # Dispatcher's "other -> log + fail open" arm must:
       #   - log a :warning naming the bad return value
@@ -340,7 +334,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       GenServer.stop(plugin_pid)
     end
 
-    test "conditional resolver on dead pid → :exit non-timeout → Logger.warning + fail open (D-22)" do
+    test "conditional resolver on dead pid → :exit non-timeout → Logger.warning + fail open" do
       # Register with notify: dead_pid so GenServer.call hits :noproc, exercising
       # the dispatcher's `:exit, reason` catch arm (distinct from the timeout arm).
       dead_pid = spawn(fn -> :ok end)
@@ -372,11 +366,10 @@ defmodule Eclipse.TriggerDispatcherTest do
       :ok = Eclipse.Triggers.unregister(:dead_pid_resolver, self())
     end
 
-    test ":conditional with notify: nil is rejected at registration (WR-03)" do
-      # WR-03: registering a :conditional trigger without a notify pid would
-      # leave the hot-path apply_effect/3 either logging per matching segment
-      # (old behavior) or hitting a FunctionClauseError (post-fix). Fail fast
-      # at registration so neither pathology is possible. The macro-injected
+    test ":conditional with notify: nil is rejected at registration" do
+      # Registering a :conditional trigger without a notify pid would leave the
+      # hot-path apply_effect/3 hitting a FunctionClauseError. Fail fast at
+      # registration so that pathology is impossible. The macro-injected
       # @match path always sets notify: self(), so this only catches imperative
       # Eclipse.Triggers.register/1 callers (tests, future plugins).
       result =
@@ -392,7 +385,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert result == {:error, :conditional_requires_notify}
     end
 
-    test "conditional resolver does not respond → 50ms timeout + Logger.warning + fallback to :none (D-21, D-22)" do
+    test "conditional resolver does not respond → 50ms timeout + Logger.warning + fallback to :none" do
       # Use the NonRespondingConditional fixture: handler sleeps 200ms which
       # exceeds the 50ms @conditional_timeout in TriggerDispatcher.
       {:ok, plugin_pid} = GenServer.start_link(Eclipse.TestPlugin.NonRespondingConditional, [])
@@ -402,7 +395,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       log =
         capture_log(fn ->
           out = TriggerDispatcher.process(seg, nil)
-          # Fail-open per D-22: the segment is unchanged (no :gag flag, no replace).
+          # Fail-open: the segment is unchanged (no :gag flag, no replace).
           refute Eclipse.Segment.gagged?(out)
           assert out.raw_text == seg.raw_text
         end)
@@ -414,8 +407,8 @@ defmodule Eclipse.TriggerDispatcherTest do
     end
   end
 
-  describe "GMCP prefix-match (Pitfall 6 + REVIEW REVISION Concern #3)" do
-    test "REVIEW REVISION — GMCP prefix-match three-way regression: 'Char' fires for Char.Vitals + Char.Items.List, NOT NotChar.X / Charisma.Foo (Pitfall 6)" do
+  describe "GMCP prefix-match" do
+    test "GMCP prefix-match three-way regression: 'Char' fires for Char.Vitals + Char.Items.List, NOT NotChar.X / Charisma.Foo" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :char_prefix,
@@ -449,7 +442,7 @@ defmodule Eclipse.TriggerDispatcherTest do
     end
   end
 
-  describe "multi-match composition (D-24)" do
+  describe "multi-match composition" do
     test "any :gag wins over any :replace" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
@@ -477,43 +470,43 @@ defmodule Eclipse.TriggerDispatcherTest do
       # :gag MUST win on flags regardless of registration order.
       assert Eclipse.Segment.gagged?(out)
 
-      # Both notifications fire (D-25 cast immediately).
+      # Both notifications fire (cast immediately).
       assert_receive {:trigger_match, :m_replace, _, _, _}, 100
       assert_receive {:trigger_match, :m_gag, _, _, _}, 100
     end
   end
 
-  describe "Plan 04B — cursor + cursor-index tables, conn_monitors, count_cursors/0, 5-tuple notify (Task 1)" do
-    test "Plan 04B — :eclipse_chain_cursors ETS table exists and is empty in steady state" do
+  describe "cursor + cursor-index tables, conn_monitors, count_cursors/0, 5-tuple notify" do
+    test ":eclipse_chain_cursors ETS table exists and is empty in steady state" do
       assert :ets.whereis(:eclipse_chain_cursors) != :undefined,
-             "Plan 04B Task 1 must create :eclipse_chain_cursors named ETS table"
+             "must create :eclipse_chain_cursors named ETS table"
     end
 
-    test "Plan 04B — :eclipse_chain_cursor_index ETS table exists" do
+    test ":eclipse_chain_cursor_index ETS table exists" do
       assert :ets.whereis(:eclipse_chain_cursor_index) != :undefined,
-             "Plan 04B Task 1 must create :eclipse_chain_cursor_index named ETS table"
+             "must create :eclipse_chain_cursor_index named ETS table"
     end
 
-    test "Plan 04B — dispatcher state carries conn_monitors only (HI-03 + ME-05 retired conns_index + cursor_count)" do
-      # HI-03 — `conns_index` GS-state mirror was retired. Cursor index
-      # lives entirely in `:eclipse_chain_cursor_index` ETS (keyed by
-      # {conn_pid, owner, chain_id} with no value).
-      # ME-05 — `cursor_count` GS-state field was retired; count_cursors/0
-      # now reads `:ets.info(@cursor_table, :size)` lazily.
+    test "dispatcher state carries conn_monitors only (no conns_index / cursor_count mirrors)" do
+      # The cursor index lives entirely in `:eclipse_chain_cursor_index` ETS
+      # (keyed by {conn_pid, owner, chain_id} with no value), and
+      # count_cursors/0 reads `:ets.info(@cursor_table, :size)` lazily — so
+      # neither a `conns_index` GS-state mirror nor a `cursor_count` GS-state
+      # field exists.
       state = :sys.get_state(TriggerDispatcher)
-      assert Map.has_key?(state, :conn_monitors), "state.conn_monitors must exist (D-02)"
-      refute Map.has_key?(state, :conns_index), "state.conns_index was retired in HI-03"
+      assert Map.has_key?(state, :conn_monitors), "state.conn_monitors must exist"
+      refute Map.has_key?(state, :conns_index), "state.conns_index must not be present"
       refute Map.has_key?(state, :cursor_count), "state.cursor_count was retired in ME-05"
     end
 
-    test "ME-05 — count_cursors/0 reads :ets.info on the cursor table lazily" do
+    test "count_cursors/0 reads :ets.info on the cursor table lazily" do
       assert function_exported?(TriggerDispatcher, :count_cursors, 0),
              "TriggerDispatcher.count_cursors/0 must be a public function"
 
       assert TriggerDispatcher.count_cursors() == 0
     end
 
-    test "Plan 04B — notify envelope is 5-tuple {:trigger_match, id, captures, seg, conn_pid}" do
+    test "notify envelope is 5-tuple {:trigger_match, id, captures, seg, conn_pid}" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :nshape,
@@ -531,7 +524,7 @@ defmodule Eclipse.TriggerDispatcherTest do
     end
   end
 
-  describe "Plan 04A — direction-tagged source-bucket landing (D-04, latency budget)" do
+  describe "direction-tagged source-bucket landing" do
     test "registrations land in direction-tagged source-bucketed tables — :server/:line gets the row, others stay empty" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
@@ -550,9 +543,9 @@ defmodule Eclipse.TriggerDispatcherTest do
     end
   end
 
-  describe "WR-04 — dispatcher restart + heir transfer (regression)" do
+  describe "dispatcher restart + heir transfer" do
     test "killing TriggerDispatcher with PluginManager alive — heir flow leaves tables usable" do
-      # WR-04 regression: drop_old_then_create/3's production path coordinates
+      # drop_old_then_create/3's production path coordinates
       # ETS-table cleanup with PluginManager (the heir). On dispatcher crash,
       # BEAM heir-transfers each table to PluginManager; the new dispatcher's
       # handle_continue then GenServer.calls PluginManager to drop the
@@ -596,7 +589,7 @@ defmodule Eclipse.TriggerDispatcherTest do
         refute new_pid == before_pid, "dispatcher must restart with a new pid"
 
         # Tables are heir-deleted and recreated empty. List should be [] (any
-        # imperative triggers from previous tests are lost — Eclipse.Triggers
+        # imperative triggers from previous tests are dropped — Eclipse.Triggers
         # @moduledoc documents this volatility).
         assert Eclipse.Triggers.list() == []
 
@@ -616,21 +609,14 @@ defmodule Eclipse.TriggerDispatcherTest do
   end
 
   # ==========================================================================
-  # Phase 6.2 — RED test stubs for dispatcher hot-path gate, apply_effect/3
-  # one-shot clauses with revert, and new GenServer messages.
+  # Dispatcher hot-path gate, apply_effect/3 one-shot clauses with revert, and
+  # the GenServer messages :set_enabled / :set_enabled_all / :arm_one_shot.
   #
-  # All describes are skipped until Plans 02-05 land the production code.
-  # Skip pattern: @tag :skip above + @describetag :skip inside.
-  #
-  # IN-04 NOTE: the historical Wave 0 compilation constraint comment said
-  # `:original_effect` and `:enabled` were not yet fields on %Eclipse.Trigger{}.
-  # Those fields ARE now part of the struct (Plan 02). Tests below use
-  # literal struct syntax directly; the Map.put workarounds have been
-  # removed along with their credo suppressors.
-  # Chain-marker maps are plain maps — no workaround needed for those.
+  # `:original_effect` and `:enabled` are fields on %Eclipse.Trigger{}, so tests
+  # use literal struct syntax directly. Chain-marker maps are plain maps.
   # ==========================================================================
 
-  describe "Phase 6.2 — apply_trigger/4 enabled hot-path gate (Req 3)" do
+  describe "apply_trigger/4 enabled hot-path gate (Req 3)" do
     test "disabled Trigger receives matching segment — no {:trigger_match, ...} fired; acc unchanged (SPEC row 6)" do
       # Pre-arm: set enabled: false via direct ETS write
       t_disabled =
@@ -674,19 +660,19 @@ defmodule Eclipse.TriggerDispatcherTest do
       t = %T{id: :gate03, source: :line, pattern: ~r/^gate03$/, owner: self(), notify: self()}
       :ets.insert(:eclipse_triggers_server_line, {{self(), :gate03}, t})
 
-      # Phase 1: enabled (default) — notification fires
+      # Step 1: enabled (default) — notification fires
       seg = line_seg("gate03")
       TriggerDispatcher.process(seg, nil)
       conn_pid = self()
       assert_receive {:trigger_match, :gate03, [], ^seg, ^conn_pid}, 100
 
-      # Phase 2: disable via direct ETS write — no notification
+      # Step 2: disable via direct ETS write — no notification
       t_disabled = %{t | enabled: false}
       :ets.insert(:eclipse_triggers_server_line, {{self(), :gate03}, t_disabled})
       TriggerDispatcher.process(seg, nil)
       refute_receive {:trigger_match, :gate03, _, _, _}, 50
 
-      # Phase 3: re-enable via direct ETS write — notification fires again
+      # Step 3: re-enable via direct ETS write — notification fires again
       t_enabled = %{t | enabled: true}
       :ets.insert(:eclipse_triggers_server_line, {{self(), :gate03}, t_enabled})
       TriggerDispatcher.process(seg, nil)
@@ -694,7 +680,7 @@ defmodule Eclipse.TriggerDispatcherTest do
     end
   end
 
-  describe "Phase 6.2 — apply_effect/3 :gag_once and {:replace_once, _} clauses with revert (Req 7)" do
+  describe "apply_effect/3 :gag_once and {:replace_once, _} clauses with revert (Req 7)" do
     test ":gag_once — apply produces :gag flag AND ETS reverts to effect: :none, original_effect: nil (SPEC row 11)" do
       # Pre-arm row: trigger with effect: :gag_once, original_effect: :none
       t_armed = %Eclipse.Trigger{
@@ -880,8 +866,8 @@ defmodule Eclipse.TriggerDispatcherTest do
     end
   end
 
-  describe "Phase 6.2 — dispatcher GenServer messages: :set_enabled, :set_enabled_all, :arm_one_shot (Reqs 3, 4, 8, 9)" do
-    test "{:set_enabled, id, owner, false} returns :ok and ETS row is flipped (D-05)" do
+  describe "dispatcher GenServer messages: :set_enabled, :set_enabled_all, :arm_one_shot (Reqs 3, 4, 8, 9)" do
+    test "{:set_enabled, id, owner, false} returns :ok and ETS row is flipped" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :se01,
@@ -912,7 +898,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       Process.exit(wrong_owner, :kill)
     end
 
-    test "{:set_enabled, id, owner, _} on chain-marker row (length-N) flips chain-marker enabled (D-06 both shapes)" do
+    test "{:set_enabled, id, owner, _} on chain-marker row (length-N) flips chain-marker enabled" do
       {:ok, _} =
         Eclipse.Triggers.register_chain(%Eclipse.Chain{
           id: :se03,
@@ -933,7 +919,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(marker, :enabled) == false
     end
 
-    test "{:set_enabled} ALSO flips matching skeleton row in :eclipse_chain_skeletons (Pitfall 6 drift defense)" do
+    test "{:set_enabled} ALSO flips matching skeleton row in :eclipse_chain_skeletons (drift defense)" do
       {:ok, _} =
         Eclipse.Triggers.register_chain(%Eclipse.Chain{
           id: :se04,
@@ -954,7 +940,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(skeleton, :enabled, :not_present) == false
     end
 
-    test "{:set_enabled_all, owner, false} rewrites all owner rows across buckets; idempotent (D-17 + Pitfall 7)" do
+    test "{:set_enabled_all, owner, false} rewrites all owner rows across buckets; idempotent" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :sea01,
@@ -981,7 +967,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert :ok = GenServer.call(TriggerDispatcher, {:set_enabled_all, self(), false})
     end
 
-    test "{:arm_one_shot, id, owner, :gag_once} on Trigger with effect: :none → row updated (D-05 arming)" do
+    test "{:arm_one_shot, id, owner, :gag_once} on Trigger with effect: :none → row updated" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :aos01,
@@ -1025,7 +1011,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert row2.original_effect == {:replace, replace_fn}
     end
 
-    test "{:arm_one_shot} on :conditional trigger returns {:error, :incompatible_with_conditional}; row unchanged (Req 9 + Pitfall 5)" do
+    test "{:arm_one_shot} on :conditional trigger returns {:error, :incompatible_with_conditional}; row unchanged (Req 9)" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :aos03,
@@ -1052,7 +1038,7 @@ defmodule Eclipse.TriggerDispatcherTest do
                )
     end
 
-    test "D-08 orthogonality — :set_enabled false does NOT consume pending one-shot; re-enable + match consumes it" do
+    test "enable/effect orthogonality — :set_enabled false does NOT consume pending one-shot; re-enable + match consumes it" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :aos04,
@@ -1085,11 +1071,11 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(reverted, :original_effect) == nil
     end
 
-    # Phase 6.2 D-15 + D-18 — chain-marker arming tests
-    # These tests write chain-marker maps directly to a bucket via :ets.insert/2
-    # (bypassing register_chain/1) to isolate the :arm_one_shot handler behavior.
+    # Chain-marker arming tests. These write chain-marker maps directly to a
+    # bucket via :ets.insert/2 (bypassing register_chain/1) to isolate the
+    # :arm_one_shot handler behavior.
 
-    test ":arm_one_shot on length-1 chain-marker with effect: :none → :ok; marker has effect: :gag_once, original_effect: :none (D-15 + D-18)" do
+    test ":arm_one_shot on length-1 chain-marker with effect: :none → :ok; marker has effect: :gag_once, original_effect: :none" do
       owner = self()
 
       marker = %{
@@ -1114,12 +1100,12 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(updated, :effect) == :gag_once
       assert Map.get(updated, :original_effect) == :none
 
-      # D-18: skeleton NOT touched (no skeleton was registered, confirming no
+      # Skeleton NOT touched (no skeleton was registered, confirming no
       # side-effect write to :eclipse_chain_skeletons)
       assert :ets.lookup(:eclipse_chain_skeletons, {owner, :cm_arm01}) == []
     end
 
-    test ":arm_one_shot on length-1 marker with replace effect → {:replace_once, X}; original preserved (D-15 + D-18)" do
+    test ":arm_one_shot on length-1 marker with replace effect → {:replace_once, X}; original preserved" do
       owner = self()
       replace_fn = fn _captures, seg -> seg.raw_text end
 
@@ -1150,7 +1136,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(updated, :original_effect) == {:replace, replace_fn}
     end
 
-    test ":arm_one_shot on length-N chain-marker (step_count: 2) → {:error, :requires_length_1}; ETS unchanged (Req 11)" do
+    test ":arm_one_shot on length-N chain-marker (step_count: 2) → {:error, :requires_length_1}; ETS unchanged" do
       owner = self()
 
       marker = %{
@@ -1178,7 +1164,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(still, :original_effect) == nil
     end
 
-    test ":arm_one_shot on chain-marker with effect: :conditional → {:error, :incompatible_with_conditional}; ETS unchanged (Req 9 parallel guard)" do
+    test ":arm_one_shot on chain-marker with effect: :conditional → {:error, :incompatible_with_conditional}; ETS unchanged (Req 9)" do
       owner = self()
 
       marker = %{
@@ -1206,7 +1192,7 @@ defmodule Eclipse.TriggerDispatcherTest do
       assert Map.get(still, :original_effect) == nil
     end
 
-    test ":arm_one_shot on length-1 chain-marker — chain skeleton NOT touched (D-18 runtime stash on marker only)" do
+    test ":arm_one_shot on length-1 chain-marker — chain skeleton NOT touched (runtime stash on marker only)" do
       owner = self()
 
       # Register a real chain so a skeleton exists in :eclipse_chain_skeletons
@@ -1228,7 +1214,7 @@ defmodule Eclipse.TriggerDispatcherTest do
 
       assert :ok = GenServer.call(TriggerDispatcher, {:arm_one_shot, :cm_arm05, owner, :gag_once})
 
-      # Skeleton must NOT have changed (D-18 — runtime stash lives on marker only)
+      # Skeleton must NOT have changed (runtime stash lives on marker only)
       [{_, skeleton_after}] = :ets.lookup(:eclipse_chain_skeletons, {owner, :cm_arm05})
       assert Map.get(skeleton_after, :effect) == :none
       assert Map.get(skeleton_after, :original_effect, :not_present) == :not_present

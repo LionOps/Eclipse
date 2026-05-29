@@ -2,13 +2,13 @@ defmodule Eclipse.TelnetParser do
   @moduledoc """
   Pure-function telnet IAC state machine with MCCP2 zlib streaming decompression.
 
-  Decisions implemented here:
-    D-01: Two instances of this module's state are held by ConnectionHandler — one
-          for the server direction and one for the client direction. Both directions
-          share this same pure parser module.
-    D-04: MCCP2 zlib state lives inside this FSM because mid-packet boundary
-          handling (remaining bytes in the same TCP packet are already compressed
-          after SB MCCP2 SE) cannot be cleanly separated from the IAC parser state.
+  Design notes:
+    * ConnectionHandler holds two instances of this module's state — one for the
+      server direction and one for the client direction. Both directions share
+      this same pure parser module.
+    * MCCP2 zlib state lives inside this FSM because mid-packet boundary handling
+      (remaining bytes in the same TCP packet are already compressed after
+      SB MCCP2 SE) cannot be cleanly separated from the IAC parser state.
 
   Public API:
     feed/2 — accepts a %TelnetParser{} state and a binary.
@@ -25,7 +25,7 @@ defmodule Eclipse.TelnetParser do
   require Logger
   use Eclipse.Telnet
 
-  # Security guard: max decompressed bytes per TCP delivery (T-02-02-02).
+  # Security guard: max decompressed bytes per TCP delivery.
   # Normal MUD traffic is <64KB. 1MB is a safe upper bound before signaling
   # a decompression bomb to the caller.
   @max_decompressed_bytes 1_048_576
@@ -40,7 +40,7 @@ defmodule Eclipse.TelnetParser do
   Feed raw bytes into the parser state machine.
 
   Returns `{new_state, [event]}` on success, or `{:error, :decompression_bomb}`
-  if MCCP2 decompression output exceeds 1MB (security guard T-02-02-02).
+  if MCCP2 decompression output exceeds 1MB (security guard).
   """
   def feed(%__MODULE__{zlib: nil} = state, data) when is_binary(data) do
     feed_bytes(state, data, [])
@@ -49,7 +49,7 @@ defmodule Eclipse.TelnetParser do
   def feed(%__MODULE__{zlib: z} = state, data) when is_binary(data) do
     decompressed = IO.iodata_to_binary(:zlib.inflate(z, data))
 
-    # T-02-02-02: Decompression bomb guard.
+    # Decompression bomb guard.
     # A malicious server could send a tiny compressed payload that expands to gigabytes.
     # Cap at 1MB per TCP delivery. ConnectionHandler.handle_info must pattern-match
     # on {:error, :decompression_bomb} and call {:stop, :decompression_bomb, state}.
@@ -152,7 +152,7 @@ defmodule Eclipse.TelnetParser do
     feed_bytes(%{state | mode: :subneg_iac}, rest, acc)
   end
 
-  # :subneg mode — T-02-02-01: subneg buffer cap at 64KB.
+  # :subneg mode — subneg buffer cap at 64KB.
   # Prevents unbounded memory growth from a server that sends a huge subneg without SE.
   # This clause must appear BEFORE the normal accumulation clause.
   defp feed_bytes(%{mode: :subneg, buf: buf} = state, <<_byte, rest::binary>>, acc)

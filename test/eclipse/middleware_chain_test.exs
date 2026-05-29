@@ -1,9 +1,7 @@
 defmodule Eclipse.MiddlewareChainTest do
   @moduledoc """
-  Phase 05.2 integration-test scaffold for **Req. 4** (middleware substrate)
-  and **Req. 6** (gag becomes a flag, not a halt).
-
-  Implemented by Plan 03 — was `@tag :pending` in Plan 01.
+  Integration tests for **Req. 4** (middleware substrate) and **Req. 6** (gag
+  becomes a flag, not a halt).
   """
   use ExUnit.Case, async: false
   @moduletag :middleware_chain
@@ -33,7 +31,7 @@ defmodule Eclipse.MiddlewareChainTest do
   end
 
   describe "empty chain identity" do
-    test "empty chain returns segment unchanged (Pitfall 10 — :client direction symmetry)" do
+    test "empty chain returns segment unchanged (:client direction symmetry)" do
       seg = Segment.line("hello", "hello")
       assert Chain.run([], seg) == seg
     end
@@ -47,7 +45,7 @@ defmodule Eclipse.MiddlewareChainTest do
     end
   end
 
-  describe "Req. 6 — :gag is a flag, not a halt (Pitfall 4)" do
+  describe "Req. 6 — :gag is a flag, not a halt" do
     @tag :gag_flag_propagation
     test "stage A sets :gag → stage B still runs AND observes :gag in segment.flags" do
       Process.register(self(), :test_middleware_recorder_target)
@@ -92,7 +90,7 @@ defmodule Eclipse.MiddlewareChainTest do
       assert log =~ "deliberate_throw"
     end
 
-    test "stage returning non-Segment is logged + original passes through (T-05.2-03-02)" do
+    test "stage returning non-Segment is logged + original passes through" do
       Process.register(self(), :test_middleware_recorder_target)
       seg = Segment.line("hello", "hello")
 
@@ -120,7 +118,7 @@ defmodule Eclipse.MiddlewareChainTest do
     end
   end
 
-  describe "use Eclipse.Middleware default __eclipse_table__/0 (REVIEW REVISION — gemini Suggestion 1)" do
+  describe "use Eclipse.Middleware default __eclipse_table__/0" do
     test "middleware that does not override __eclipse_table__/0 returns nil" do
       assert MiddlewareNoTable.__eclipse_table__() == nil
     end

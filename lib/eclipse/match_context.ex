@@ -2,16 +2,15 @@ defmodule Eclipse.MatchContext do
   require Logger
 
   @moduledoc """
-  Per-chain capture accumulator (Phase 06 — Reqs 1-3; Task 2 amendment).
+  Per-chain capture accumulator (Reqs 1-3).
 
-  A match-context structure
-  (`the reference implementation`), with a step-keyed
-  `:merged` shape for presence-based pattern matching on optional steps.
+  Uses a step-keyed `:merged` shape for presence-based pattern matching on
+  optional steps.
 
-  Always passed to chain handlers as the `captures` arg in the new arity-4
-  shape `(captures, seg, conn_pid, state)` — uniform for length-1 and
-  length-N chains (per CONTEXT.md Discretion). Length-1 chains receive a
-  single-frame MatchContext rather than a bare list-of-strings.
+  Always passed to chain handlers as the `captures` arg in the arity-4 shape
+  `(captures, seg, conn_pid, state)` — uniform for length-1 and length-N chains.
+  Length-1 chains receive a single-frame MatchContext rather than a bare
+  list-of-strings.
 
   ## Fields
 
@@ -19,9 +18,9 @@ defmodule Eclipse.MatchContext do
                       order (NOT reversed). One frame per matched chain step.
     * `:merged`     — step-keyed map of accumulated kwargs/captures:
                       `%{step_name => %{capture_key => value | [values_for_multimatch]}}`.
-                      Inner submap follows last-wins for non-multimatch keys
-                      and list-append for multimatch keys (the same rule as
-                      pre-amendment, just nested INSIDE the step's submap).
+                      The inner submap follows last-wins for non-multimatch keys
+                      and list-append for multimatch keys, nested INSIDE the
+                      step's submap.
                       Optional steps that didn't match are simply absent from
                       `merged` — no nil entry, no empty submap.
                       Steps with positional-list captures (regex without named
@@ -32,7 +31,7 @@ defmodule Eclipse.MatchContext do
                       overwrite). Union of all `multimatch_keys` passed across
                       `add_frame/3` calls; no duplicates.
 
-  ## Step name semantics (Task 2 amendment)
+  ## Step name semantics
 
   Step names are atoms. Authors override via the `as:` modifier in the spec
   keyword list (`then_maybe {:line, ~r/.../, as: :collapse}`). When omitted,
@@ -50,16 +49,16 @@ defmodule Eclipse.MatchContext do
   defmodule Frame do
     @moduledoc """
     One matched chain step. `step_index` is 1-based (1 for the `match` root,
-    2 for the first `then`, etc.) and remains the cursor's progress marker.
+    2 for the first `then`, etc.) and is the cursor's progress marker.
 
-    Task 2 amendment adds `:step` — an atom step-name identifier (e.g. `:match`,
-    `:then_1`, or an `as:`-overridden name like `:collapse`). The dispatcher
-    threads `step.step_name` from the runtime step map into this field at
-    Frame construction time. `add_frame/3` reads it to choose the merged-key.
+    `:step` is an atom step-name identifier (e.g. `:match`, `:then_1`, or an
+    `as:`-overridden name like `:collapse`). The dispatcher threads
+    `step.step_name` from the runtime step map into this field at Frame
+    construction time. `add_frame/3` reads it to choose the merged-key.
 
     `:context` is the optional `context: %{...}` map from the step's keyword
-    form (D-03 step modifier in `Eclipse.Chain.step()`); nil when the step
-    had no `context:` tag.
+    form (a step modifier in `Eclipse.Chain.step()`); nil when the step had no
+    `context:` tag.
     """
 
     @type t :: %__MODULE__{
@@ -123,10 +122,10 @@ defmodule Eclipse.MatchContext do
   # without a :step field shouldn't produce merged entries. Production
   # always sets :step via the dispatcher.
   #
-  # WR-11 — log loudly if this branch is ever hit with non-list captures.
-  # The discard is correct for tests, but if a production registration path
-  # ever drifts `step_name` to nil, captures would silently disappear with
-  # no signal. The log makes regressions loud without changing behavior.
+  # Log loudly if this branch is ever hit with non-list captures. The discard
+  # is correct for tests, but if a production registration path ever drifts
+  # `step_name` to nil, captures would silently disappear with no signal. The
+  # log makes regressions loud without changing behavior.
   defp merge_into_step(merged, nil, new_captures, _mm_keys) do
     Logger.warning(
       "Eclipse.MatchContext.add_frame received Frame with nil :step and " <>
@@ -139,9 +138,9 @@ defmodule Eclipse.MatchContext do
   end
 
   # Named-map captures: write/merge under the step's submap. The submap is
-  # created lazily on first frame for that step name; subsequent frames for
-  # the same step (e.g. repeating: true) merge into the existing submap with
-  # the same multimatch / last-wins rules as the pre-PR-18 flat shape.
+  # created lazily on the first frame for that step name; subsequent frames for
+  # the same step (e.g. repeating: true) merge into the existing submap with the
+  # same multimatch / last-wins rules.
   defp merge_into_step(merged, step_name, new_captures, mm_keys)
        when is_atom(step_name) and is_map(new_captures) do
     existing = Map.get(merged, step_name, %{})

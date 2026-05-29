@@ -3,9 +3,8 @@ defmodule Eclipse.Triggers do
   Public API for trigger registration. Backed by ETS tables owned by
   `Eclipse.Middleware.TriggerDispatcher`; auto-cleanup via `Process.monitor`.
 
-  Per CONTEXT.md D-23: triggers are keyed by `{owner_pid, id}` within their
-  direction-tagged source-bucket. Cross-plugin id collisions are impossible by
-  construction.
+  Triggers are keyed by `{owner_pid, id}` within their direction-tagged
+  source-bucket. Cross-plugin id collisions are impossible by construction.
 
   ## ⚠ Cross-kind `{owner, id}` Uniqueness (imperative API only)
 
@@ -28,13 +27,13 @@ defmodule Eclipse.Triggers do
   runtime-driven registration paths. Imperative callers MUST ensure
   `{owner, id}` is unique across both `register/1` and `register_chain/1`.
 
-  Per CONTEXT.md D-26: tagged-tuple errors —
+  Tagged-tuple errors —
   `register/1` → `{:ok, id} | {:error, :duplicate | :invalid_pattern | :invalid_effect | :conditional_requires_notify}`;
   `register_chain/1` → `{:ok, id} | {:error, :duplicate | :invalid_pattern | :invalid_effect | :invalid_modifiers | :effect_requires_length_1}`;
   `unregister/1`, `unregister/2` → `:ok | {:error, :not_found}`;
   `update/2` → `:ok | {:error, :not_found | :invalid_pattern | :invalid_effect | :duplicate}`.
 
-  ## ETS layout — six direction-tagged buckets (Phase 6 Plan 04A — D-04)
+  ## ETS layout — six direction-tagged buckets
 
   Triggers are stored in **six named tables** —
   `:eclipse_triggers_server_line`, `:eclipse_triggers_server_prompt`,
@@ -45,14 +44,12 @@ defmodule Eclipse.Triggers do
   layout would walk even when no triggers exist for the segment's
   direction/source pair.
 
-  The 5.2 three-table layout (`:eclipse_triggers_line` / `_prompt` / `_gmcp`)
-  was REPLACED outright per the Project Assumption (no backwards compatibility
-  required through milestone 1). The 5.2 `all_for_source/1` entry point is
-  removed in favor of `all_for_source/2`. Existing callers default to
-  `direction: :server` automatically via the `Eclipse.Trigger.direction`
-  field default (Plan 02).
+  `all_for_source/2` is the sole reader entry point — it takes an explicit
+  `direction` and `source` and returns the matching bucket directly. Callers
+  that omit a direction get `:server` via the `Eclipse.Trigger.direction`
+  field default.
 
-  ## Hot-Path Warning for `{:replace, fn}` Closures (REVIEW REVISION)
+  ## Hot-Path Warning for `{:replace, fn}` Closures
 
   A trigger registered with `effect: {:replace, fun}` runs `fun.(captures, seg)`
   on the **connection's hot path** inside `Eclipse.ConnectionHandler` — the
@@ -63,20 +60,19 @@ defmodule Eclipse.Triggers do
 
   For computation that needs the plugin's state or external IO, use
   `effect: :conditional` instead. Conditional resolvers run inside the plugin's
-  own GenServer with a 50ms timeout (D-21). This isolates the connection
-  process from slow plugin work.
+  own GenServer with a 50ms timeout. This isolates the connection process from
+  slow plugin work.
 
-  ## Imperative Trigger Volatility (REVIEW REVISION)
+  ## Imperative Trigger Volatility
 
   Triggers registered **imperatively** at runtime — via
   `Eclipse.Triggers.register/1` from non-init code — are **lost** when
   `Eclipse.Middleware.TriggerDispatcher` restarts. The dispatcher recreates
-  its ETS tables fresh on every start (Pitfall 3 recommendation b —
-  delete-and-let-plugins-re-emit).
+  its ETS tables fresh on every start (delete-and-let-plugins-re-emit).
 
-  **Declarative** `@trigger` declarations in plugin modules re-register
+  **Declarative** chain decorators (`oc_match`) in plugin modules re-register
   automatically because the plugin's `init/1` invokes the macro-injected
-  `__eclipse_register_triggers__/0` on every start, including restarts.
+  `__eclipse_register_chains__/0` on every start, including restarts.
 
   Plugins that register triggers imperatively MUST re-register them in their
   own `eclipse_init/1` for restart durability — otherwise an imperative
@@ -103,7 +99,7 @@ defmodule Eclipse.Triggers do
   with an explicit `Module.put_attribute(:__eclipse_capture_names__, ...)`
   pre-declaration step.
 
-  ## Phase 6.2 — Lifecycle and one-shot effects
+  ## Lifecycle and one-shot effects
 
   ### enable/disable lifecycle
 
@@ -112,7 +108,7 @@ defmodule Eclipse.Triggers do
   matching. No re-registration is required.
 
   The typical **combat-plugin "arm during prep, enable on combat entry"**
-  pattern (`D-10`):
+  pattern:
 
       # In eclipse_init/1 — register born-disabled (or register then disable)
       Eclipse.Triggers.register(%Eclipse.Trigger{id: :combat_trigger, enabled: false, ...})
@@ -126,9 +122,9 @@ defmodule Eclipse.Triggers do
   This pattern keeps trigger registration in `eclipse_init/1` (for restart
   durability) while holding the trigger inactive between combat sessions.
   Do NOT call `disable_all` or `enable_all` at combat-tick frequency — call
-  them at coarse-grained transitions (combat entry/exit) only (T-06.2-04-D1).
+  them at coarse-grained transitions (combat entry/exit) only.
 
-  ### Orthogonality of enabled state and one-shot effects (D-08)
+  ### Orthogonality of enabled state and one-shot effects
 
   `enabled` and `effect` are **independent axes**:
 
@@ -149,21 +145,21 @@ defmodule Eclipse.Triggers do
   from the FIRST arm — so the eventual revert returns to the true original
   effect, not to an intermediate one-shot kind.
 
-  **Notify-vs-revert ordering note** (WR-06): the ETS row is reverted BEFORE
-  the `{:trigger_match, id, captures, seg, conn_pid}` notify is sent — so a
-  handler that immediately re-reads `:ets.lookup(table, {owner, id})` upon
-  receiving the notify will see the reverted row (effect: original, not the
-  one-shot kind). This is per D-04 atomicity intent (single audit point for
-  the revert) but is surprising for handlers that introspect ETS state.
+  **Notify-vs-revert ordering note**: the ETS row is reverted BEFORE the
+  `{:trigger_match, id, captures, seg, conn_pid}` notify is sent — so a handler
+  that immediately re-reads `:ets.lookup(table, {owner, id})` upon receiving the
+  notify will see the reverted row (effect: original, not the one-shot kind).
+  This follows from the single-audit-point revert, but is surprising for
+  handlers that introspect ETS state.
 
-  **Targets** (D-15 + D-18): `gag_once/1,2` and `replace_once/2,3` target
-  both `%Eclipse.Trigger{}` rows registered via `register/1` AND **length-1
-  chain markers** registered via `register_chain/1` or the `oc_match` DSL.
-  Length-N chain markers (step_count > 1) return `{:error, :requires_length_1}`.
+  **Targets**: `gag_once/1,2` and `replace_once/2,3` target both
+  `%Eclipse.Trigger{}` rows registered via `register/1` AND **length-1 chain
+  markers** registered via `register_chain/1` or the `oc_match` DSL. Length-N
+  chain markers (step_count > 1) return `{:error, :requires_length_1}`.
 
   The declarative `oc_match` DSL rejects `:gag_once` and `:replace_once` flags
-  at both positional and spec-opt surfaces (Req 10 — Plan 05). Use the runtime
-  API (`gag_once/1,2`, `replace_once/2,3`) for one-shot effects.
+  at both positional and spec-opt surfaces (Req 10). Use the runtime API
+  (`gag_once/1,2`, `replace_once/2,3`) for one-shot effects.
 
   ### Volatility
 
@@ -192,25 +188,23 @@ defmodule Eclipse.Triggers do
 
   @doc """
   Register a trigger. The owner is taken from the trigger struct (typically
-  `self()` — the plugin's own pid for declarative `@trigger` bodies, since
-  D-14 fixes `notify == owner == self()` for declarative registration).
+  `self()` — the plugin's own pid for declarative chain bodies, where
+  `notify == owner == self()`).
 
-  Per Plan 04A: triggers register into ONE OF SIX direction-tagged
-  source-bucketed ETS tables, selected by `(t.direction, t.source)`. The
-  legacy 5.2 callers default to `direction: :server` via the `Trigger`
-  struct's field default (Plan 02). Same-source-and-direction duplicate
-  `{owner, id}` returns `{:error, :duplicate}`; cross-bucket id collisions
-  are NOT detected (different bucket = different table — by design per D-23).
+  Triggers register into ONE OF SIX direction-tagged source-bucketed ETS
+  tables, selected by `(t.direction, t.source)`. Callers that omit `:direction`
+  get `:server` by default via the `Trigger` struct's field default.
+  A same-source-and-direction duplicate `{owner, id}` returns
+  `{:error, :duplicate}`; cross-bucket id collisions are NOT detected (a
+  different bucket is a different table — by design).
 
-  Returns `{:ok, id}` or `{:error, :duplicate | :invalid_pattern | :invalid_effect}`
-  per D-26.
+  Returns `{:ok, id}` or `{:error, :duplicate | :invalid_pattern | :invalid_effect}`.
 
-  ⚠ HOT-PATH WARNING (REVIEW REVISION): if `effect` is `{:replace, fun}`,
-  `fun` runs on the connection's **hot path** inside `Eclipse.ConnectionHandler`.
-  Pure functions only — no blocking IO, no `GenServer.call` of any kind.
-  Use `:conditional` if you need plugin-state access or external IO; the
-  conditional resolver runs inside the plugin's own GenServer with a 50ms
-  timeout (D-21).
+  ⚠ HOT-PATH WARNING: if `effect` is `{:replace, fun}`, `fun` runs on the
+  connection's **hot path** inside `Eclipse.ConnectionHandler`. Pure functions
+  only — no blocking IO, no `GenServer.call` of any kind. Use `:conditional` if
+  you need plugin-state access or external IO; the conditional resolver runs
+  inside the plugin's own GenServer with a 50ms timeout.
   """
   @spec register(Eclipse.Trigger.t()) ::
           {:ok, atom()}
@@ -225,22 +219,20 @@ defmodule Eclipse.Triggers do
 
   @doc """
   Register a chain skeleton (multi-step trigger). Materialized at compile time
-  by the @match/@then/@then_maybe macros (Plan 05); also callable imperatively
-  for testing.
+  by the `oc_match` macro suite; also callable imperatively for testing.
 
-  The skeleton is stored in the `:eclipse_chain_skeletons` ETS table
-  (HI-02) keyed by `{chain.owner, chain.id}`. The first step's pattern is
-  registered into the appropriate direction-tagged bucket as a chain-marker
-  map for ALL chains (length-1 and length-N) per Plan 04B's unified shape.
-  Length-1 chains complete inline in the bucket walk; length-N chains
-  write a cursor row and advance it in the cursor walk until the terminator
-  step fires.
+  The skeleton is stored in the `:eclipse_chain_skeletons` ETS table keyed by
+  `{chain.owner, chain.id}`. The first step's pattern is registered into the
+  appropriate direction-tagged bucket as a chain-marker map for ALL chains
+  (length-1 and length-N) using one unified shape. Length-1 chains complete
+  inline in the bucket walk; length-N chains write a cursor row and advance it
+  in the cursor walk until the terminator step fires.
 
   Returns `{:ok, id}` or
   `{:error, :duplicate | :invalid_pattern | :invalid_effect | :invalid_modifiers | :effect_requires_length_1}`.
 
-  `:invalid_modifiers` (IN-06) flags a step whose `:modifiers` map has a
-  non-boolean `:repeating` or a non-`list-of-atoms` `:multimatch`.
+  `:invalid_modifiers` flags a step whose `:modifiers` map has a non-boolean
+  `:repeating` or a non-`list-of-atoms` `:multimatch`.
 
   `:effect_requires_length_1` flags a multi-step chain (`step_count > 1`)
   declaring `:gag` or `{:replace, _}` — both effects are length-1 only.
@@ -261,7 +253,7 @@ defmodule Eclipse.Triggers do
   end
 
   # ---------------------------------------------------------------------------
-  # Phase 6.2 — Lifecycle API: enable/1,2, disable/1,2, enable_all/0,1,
+  # Lifecycle API: enable/1,2, disable/1,2, enable_all/0,1,
   # disable_all/0,1 + One-shot arming: gag_once/1,2, replace_once/2,3
   # ---------------------------------------------------------------------------
 
@@ -270,13 +262,13 @@ defmodule Eclipse.Triggers do
   `{:error, :not_found}`.
 
   Owner is inferred from `self()`. See `enable/2` for the explicit-owner form
-  (mirrors `unregister/1,2` symmetry per D-07).
+  (mirrors the `unregister/1,2` symmetry).
 
-  ## Combat-plugin pattern (D-10)
+  ## Combat-plugin pattern
 
   Register born-disabled in `eclipse_init/1`, then call `enable/1` on combat
   entry and `disable/1` on combat exit. Arming a one-shot on a disabled trigger
-  is allowed — the token survives and fires after re-enable (D-08).
+  is allowed — the token survives and fires after re-enable.
   """
   @spec enable(atom()) :: :ok | {:error, :not_found}
   def enable(id), do: enable(id, self())
@@ -294,7 +286,8 @@ defmodule Eclipse.Triggers do
   Disable a trigger owned by the calling process. Returns `:ok` or
   `{:error, :not_found}`.
 
-  See `enable/1` for the combat-plugin pattern and the D-08 orthogonality note.
+  See `enable/1` for the combat-plugin pattern and the enabled/one-shot
+  orthogonality note.
   """
   @spec disable(atom()) :: :ok | {:error, :not_found}
   def disable(id), do: disable(id, self())
@@ -331,7 +324,7 @@ defmodule Eclipse.Triggers do
   direction-tagged buckets. Always returns `:ok` (idempotent).
 
   Call at coarse-grained transitions (combat entry/exit), NOT per combat tick
-  (T-06.2-04-D1 — calling at tick frequency can saturate the dispatcher mailbox).
+  — calling at tick frequency can saturate the dispatcher mailbox.
   """
   @spec disable_all() :: :ok
   def disable_all, do: disable_all(self())
@@ -350,22 +343,22 @@ defmodule Eclipse.Triggers do
   then the trigger atomically reverts to its original effect.
 
   Returns `:ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}`
-  (D-09 locked error set — no `:disabled` tag).
+  (the locked error set — no `:disabled` tag).
 
-  **Targets** (D-15 + D-18): arms both `%Eclipse.Trigger{}` rows registered via
-  `register/1` AND length-1 chain markers registered via `register_chain/1` or
-  the `oc_match` DSL. Length-N chains (step_count > 1) return
+  **Targets**: arms both `%Eclipse.Trigger{}` rows registered via `register/1`
+  AND length-1 chain markers registered via `register_chain/1` or the
+  `oc_match` DSL. Length-N chains (step_count > 1) return
   `{:error, :requires_length_1}`.
 
-  **Arming on a disabled trigger is allowed** (D-08) — the token survives and
-  fires after `enable/1`.
+  **Arming on a disabled trigger is allowed** — the token survives and fires
+  after `enable/1`.
 
   **Last-call-wins**: calling `gag_once/1` again before any match replaces the
   pending kind but preserves `original_effect` from the FIRST arm.
 
   **Declarative DSL**: `:gag_once` is runtime-only. The `oc_match` macro
   rejects `:gag_once` as a positional flag or spec-opt with a CompileError
-  pointing here (Req 10 — Plan 05).
+  pointing here (Req 10).
   """
   @spec gag_once(atom()) ::
           :ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}
@@ -388,10 +381,10 @@ defmodule Eclipse.Triggers do
   `{:replace, value_or_fun}` semantics, then the trigger reverts.
 
   Returns `:ok | {:error, :not_found | :incompatible_with_conditional | :requires_length_1}`
-  (D-09 locked error set).
+  (the locked error set).
 
-  See `gag_once/1` for the full target + last-call-wins + D-08 notes.
-  The closure runs on the connection hot path — keep it pure (no IO, no
+  See `gag_once/1` for the full target, last-call-wins, and disabled-arming
+  notes. The closure runs on the connection hot path — keep it pure (no IO, no
   `GenServer.call`). See the hot-path warning in the module doc.
   """
   @spec replace_once(atom(), binary() | (list(), Eclipse.Segment.t() -> binary())) ::
@@ -413,14 +406,14 @@ defmodule Eclipse.Triggers do
 
   @doc """
   Unregister a trigger registered by the calling process. Returns `:ok` or
-  `{:error, :not_found}` per D-26.
+  `{:error, :not_found}`.
   """
   @spec unregister(atom()) :: :ok | {:error, :not_found}
   def unregister(id), do: unregister(id, self())
 
   @doc """
   Unregister a trigger owned by an explicit pid (cross-plugin cleanup).
-  Returns `:ok` or `{:error, :not_found}` per D-26.
+  Returns `:ok` or `{:error, :not_found}`.
   """
   @spec unregister(atom(), pid()) :: :ok | {:error, :not_found}
   def unregister(id, owner) when is_pid(owner) do
@@ -430,17 +423,17 @@ defmodule Eclipse.Triggers do
   @doc """
   Update fields on a trigger registered by the calling process. The trigger
   is mutated in place — the dispatcher does NOT call `Process.monitor` again
-  (Pitfall 7: monitor leak prevention). If the `:source` or `:direction`
-  field changes, the row is moved from its old direction-tagged source-bucket
-  table to the new one.
+  (this prevents a monitor leak). If the `:source` or `:direction` field
+  changes, the row is moved from its old direction-tagged source-bucket table
+  to the new one.
 
   Returns `:ok` or
   `{:error, :not_found | :invalid_pattern | :invalid_effect | :duplicate}`.
 
-  `:duplicate` (ME-01) flags a cross-bucket `:source`/`:direction` change
-  that would collide with an existing `{owner, id}` in the destination
-  bucket. The row stays in its original bucket; the caller must
-  `unregister/1` + `register/1` with a different id to resolve.
+  `:duplicate` flags a cross-bucket `:source`/`:direction` change that would
+  collide with an existing `{owner, id}` in the destination bucket. The row
+  stays in its original bucket; the caller must `unregister/1` + `register/1`
+  with a different id to resolve.
   """
   @spec update(atom(), keyword()) ::
           :ok
@@ -452,13 +445,12 @@ defmodule Eclipse.Triggers do
   @doc """
   In-path read: returns all triggers registered for the given (direction, source)
   pair. Pure ETS read of exactly ONE direction-tagged source-bucketed table;
-  no GenServer hop, no filter walk. Called from
-  `Eclipse.Middleware.TriggerDispatcher.process/2`.
+  no GenServer hop, no filter walk.
 
   Returns ONLY `%Eclipse.Trigger{}` rows; chain-marker rows are filtered out.
-  Plan 04B's `process/2` uses `all_rows_for_source/2` instead to receive both
-  Trigger rows AND chain markers (markers route through the cursor advance
-  branch, Triggers through the regular dispatch branch).
+  `Eclipse.Middleware.TriggerDispatcher.process/2` uses `all_rows_for_source/2`
+  instead to receive both Trigger rows AND chain markers (markers route through
+  the cursor advance branch, Triggers through the regular dispatch branch).
   """
   @spec all_for_source(:server | :client, :line | :prompt | :gmcp) :: [Eclipse.Trigger.t()]
   def all_for_source(:server, :line), do: read_table(@server_line_table)
@@ -469,8 +461,8 @@ defmodule Eclipse.Triggers do
   def all_for_source(:client, :gmcp), do: read_table(@client_gmcp_table)
 
   @doc """
-  Plan 04B — in-path read returning BOTH `%Eclipse.Trigger{}` rows AND
-  chain-marker maps for the given (direction, source) pair. Used by
+  In-path read returning BOTH `%Eclipse.Trigger{}` rows AND chain-marker maps
+  for the given (direction, source) pair. Used by
   `Eclipse.Middleware.TriggerDispatcher.process/2` to drive both the regular
   trigger dispatch branch and the chain-cursor advance branch in one bucket
   walk. Pure ETS read; no GenServer hop.
@@ -499,15 +491,15 @@ defmodule Eclipse.Triggers do
   For tests/debugging: dump every registered trigger across all six
   direction-tagged source tables. Pure ETS read.
 
-  IN-01 NOTE: chain markers (`%{__chain__: true}` rows registered via
-  `register_chain/1` or `oc_match` DSL) are NOT returned. They live alongside
-  `%Eclipse.Trigger{}` rows in the same direction-tagged buckets but are
-  filtered out by this function. As a consequence, a user who registers a
+  NOTE: chain markers (`%{__chain__: true}` rows registered via
+  `register_chain/1` or the `oc_match` DSL) are NOT returned. They live
+  alongside `%Eclipse.Trigger{}` rows in the same direction-tagged buckets but
+  are filtered out by this function. As a consequence, a user who registers a
   length-1 chain via `oc_match` and then calls `disable/1` will NOT see the
-  disabled chain in `list/0` output. For introspection across both kinds,
-  read the chain-skeleton table (`:eclipse_chain_skeletons`) directly or
-  walk the buckets via `:ets.tab2list/1` (lower-level escape hatch — no
-  stable contract).
+  disabled chain in `list/0` output. For introspection across both kinds, read
+  the chain-skeleton table (`:eclipse_chain_skeletons`) directly or walk the
+  buckets via `:ets.tab2list/1` (a lower-level escape hatch — no stable
+  contract).
   """
   @spec list() :: [Eclipse.Trigger.t()]
   def list do
@@ -523,10 +515,10 @@ defmodule Eclipse.Triggers do
         :ets.foldl(
           fn
             {_key, %Eclipse.Trigger{} = t}, acc -> [t | acc]
-            # Plan 04A — chain-marker rows live alongside Trigger rows in the
-            # bucket. They are NOT %Eclipse.Trigger{} so we skip them here;
-            # callers that care about chain markers read from the
-            # `:eclipse_chain_skeletons` ETS table (HI-02; D-07 hot path).
+            # Chain-marker rows live alongside Trigger rows in the bucket. They
+            # are NOT %Eclipse.Trigger{} so we skip them here; callers that care
+            # about chain markers read from the `:eclipse_chain_skeletons` ETS
+            # table.
             {_key, _other}, acc -> acc
           end,
           [],

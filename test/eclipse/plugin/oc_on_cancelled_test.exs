@@ -1,30 +1,30 @@
 defmodule Eclipse.Plugin.OnCancelledTest do
   @moduledoc """
-  Phase 6.3 Plan 03 — per-def `oc_on_cancelled` decorator test suite.
+  Per-def `oc_on_cancelled` decorator test suite.
 
-  Covers compile-time validation (D-06, D-10, D-15), happy-path compilation
-  (D-12, D-14), runtime handle_info dispatch (UAT-1, UAT-2), D-08 var-name
-  preservation, D-07 ordering, and backward compatibility (UAT-6, D-17).
+  Covers compile-time validation, happy-path compilation, runtime handle_info
+  dispatch, reason-variable name preservation, clause ordering, and coexistence
+  with hand-written handle_info clauses.
 
   Test patterns used:
-  - Pattern B: Code.eval_string + function_exported? for happy-path compile tests.
-  - Pattern C: assert_raise CompileError, ~r/.../ for rejection tests.
-  - Pattern D: GenServer.start_link + send + assert_receive/refute_receive.
-  - Pattern E: ExUnit.CaptureLog.capture_log + refute log =~ "unhandled".
-  - Pattern S3: after :code.purge / :code.delete cleanup per eval_string test.
+  - Code.eval_string + function_exported? for happy-path compile tests.
+  - assert_raise CompileError, ~r/.../ for rejection tests.
+  - GenServer.start_link + send + assert_receive/refute_receive.
+  - ExUnit.CaptureLog.capture_log + refute log =~ "unhandled".
+  - after :code.purge / :code.delete cleanup per eval_string test.
   """
   use ExUnit.Case, async: false
 
   @moduletag :on_cancelled
 
   # ---------------------------------------------------------------------------
-  # Compile-time validation tests (D-06, D-10, D-15)
+  # Compile-time validation tests
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled — compile-time validation (D-06, D-10, D-15)" do
-    # UAT-5: compile-time rejection surfaces
+  describe "oc_on_cancelled — compile-time validation" do
+    # compile-time rejection surfaces
 
-    test "rejects unknown reason atom with 'oc_on_cancelled clause reason must be one of' (D-06)" do
+    test "rejects unknown reason atom with 'oc_on_cancelled clause reason must be one of'" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled clause reason must be one of/,
                    fn ->
@@ -45,7 +45,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcUnknownReason)
     end
 
-    test "rejects :badatom unknown reason with unknown-reason phrase (D-06 — second atom)" do
+    test "rejects :badatom unknown reason with unknown-reason phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled clause reason must be one of/,
                    fn ->
@@ -66,7 +66,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcUnknownReason2)
     end
 
-    test "rejects when guard clause with clause-shape phrase (D-06 guard rejection)" do
+    test "rejects when guard clause with clause-shape phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled clauses must be of the form/,
                    fn ->
@@ -129,7 +129,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcTupleLhs)
     end
 
-    test "rejects 2+ oc_on_cancelled blocks above same def with multi-block phrase citing both lines (D-10)" do
+    test "rejects 2+ oc_on_cancelled blocks above same def with multi-block phrase citing both lines" do
       assert_raise CompileError,
                    ~r/multiple oc_on_cancelled blocks above the same def are not allowed/,
                    fn ->
@@ -153,7 +153,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcMultiBlock)
     end
 
-    test "rejects oc_on_cancelled above length-1 chain with length-N-required phrase (D-15)" do
+    test "rejects oc_on_cancelled above length-1 chain with length-N-required phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled requires length-N chain/,
                    fn ->
@@ -173,7 +173,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcLength1Rejected)
     end
 
-    test "rejects arity-2 form with arity phrase (UAT-5)" do
+    test "rejects arity-2 form with arity phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled accepts a single .* block/,
                    fn ->
@@ -211,12 +211,11 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcArity3)
     end
 
-    # IN-02 gap closure: arity-1 with a non-`do:` argument should raise a
-    # friendly CompileError (citing the arity phrase) rather than a generic
-    # FunctionClauseError. Without the catch-all clause, the macro emitted
-    # `(FunctionClauseError) no function clause matching in
-    # Eclipse.Plugin.oc_on_cancelled/1` which is unhelpful.
-    test "rejects arity-1 with non-`do:` argument with arity phrase (IN-02)" do
+    # arity-1 with a non-`do:` argument raises a friendly CompileError (citing
+    # the arity phrase) rather than a generic FunctionClauseError. Without the
+    # catch-all clause, the macro would emit `(FunctionClauseError) no function
+    # clause matching in Eclipse.Plugin.oc_on_cancelled/1`, which is unhelpful.
+    test "rejects arity-1 with non-`do:` argument with arity phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled accepts a single .* block.*non-`do:` argument/s,
                    fn ->
@@ -235,11 +234,10 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcArity1Bad)
     end
 
-    # IN-03 gap closure: empty `do end` block should raise the targeted
-    # "do block must not be empty" message. `do end` lowers to
-    # {:__block__, [], []}, which previously fell through to the generic
-    # clause-shape error. Now redirected to the empty-block branch.
-    test "rejects empty `do end` block with 'do block must not be empty' phrase (IN-03)" do
+    # An empty `do end` block raises the targeted "do block must not be empty"
+    # message. `do end` lowers to {:__block__, [], []}, which is redirected to
+    # the empty-block branch rather than the generic clause-shape error.
+    test "rejects empty `do end` block with 'do block must not be empty' phrase" do
       assert_raise CompileError,
                    ~r/do.*block must not be empty/,
                    fn ->
@@ -259,9 +257,9 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcEmptyBlock)
     end
 
-    # IN-03 mirror: same friendly error for oc_on_cancelled_default with an
-    # empty `do end` block.
-    test "rejects oc_on_cancelled_default empty `do end` block with 'do block must not be empty' phrase (IN-03)" do
+    # Same friendly error for oc_on_cancelled_default with an empty `do end`
+    # block.
+    test "rejects oc_on_cancelled_default empty `do end` block with 'do block must not be empty' phrase" do
       assert_raise CompileError,
                    ~r/do.*block must not be empty/,
                    fn ->
@@ -281,9 +279,9 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcDefaultEmptyBlock)
     end
 
-    # IN-02 mirror: same friendly error for oc_on_cancelled_default/1 with a
-    # non-`do:` argument.
-    test "rejects oc_on_cancelled_default arity-1 with non-`do:` argument with arity phrase (IN-02)" do
+    # Same friendly error for oc_on_cancelled_default/1 with a non-`do:`
+    # argument.
+    test "rejects oc_on_cancelled_default arity-1 with non-`do:` argument with arity phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled_default accepts a single .* block.*non-`do:` argument/s,
                    fn ->
@@ -302,8 +300,8 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcDefaultArity1Bad)
     end
 
-    # CR-01 gap closure: orphan oc_on_cancelled above a plain def with no oc_match chain root.
-    test "rejects oc_on_cancelled above a def with no oc_match chain root with orphan phrase (CR-01)" do
+    # Orphan oc_on_cancelled above a plain def with no oc_match chain root.
+    test "rejects oc_on_cancelled above a def with no oc_match chain root with orphan phrase" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled.*no `oc_match` chain root/s,
                    fn ->
@@ -327,9 +325,9 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcOrphan)
     end
 
-    # CR-02 gap closure: bare identifier matching a SPEC-locked atom name should produce
-    # a targeted "did you mean :atom?" hint rather than the generic "complex patterns" error.
-    test "rejects bare identifier matching SPEC-locked atom with 'did you mean :cancel_on' hint (CR-02)" do
+    # A bare identifier matching a SPEC-locked atom name produces a targeted
+    # "did you mean :atom?" hint rather than the generic "complex patterns" error.
+    test "rejects bare identifier matching SPEC-locked atom with 'did you mean :cancel_on' hint" do
       assert_raise CompileError,
                    ~r/did you mean.*:cancel_on/s,
                    fn ->
@@ -351,12 +349,13 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcBareLocked)
     end
 
-    # WR-02 (review iter 2): rejecting `state` as the reason variable name.
-    # Without the rejection the emitted def head `def handle_info({:chain_cancelled, _, state}, var!(state))`
-    # treats the two `state` positions as an implicit pin — the clause only
-    # matches when reason == state map, which is never. The validator must
-    # surface this at compile time so the silent dead-code path is avoided.
-    test "rejects bare identifier `state` as reason variable with unreachable-handler error (WR-02)" do
+    # Rejecting `state` as the reason variable name. Without the rejection the
+    # emitted def head
+    # `def handle_info({:chain_cancelled, _, state}, var!(state))` treats the two
+    # `state` positions as an implicit pin — the clause only matches when
+    # reason == state map, which is never. The validator surfaces this at
+    # compile time so the silent dead-code path is avoided.
+    test "rejects bare identifier `state` as reason variable with unreachable-handler error" do
       assert_raise CompileError,
                    ~r/must not be named `state`.*unreachable/s,
                    fn ->
@@ -380,10 +379,10 @@ defmodule Eclipse.Plugin.OnCancelledTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Happy-path compilation tests (D-12, D-14)
+  # Happy-path compilation tests
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled — happy-path compilation (D-12, D-14)" do
+  describe "oc_on_cancelled — happy-path compilation" do
     test "compiles with all three SPEC-locked reasons" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcAllThreeReasons do
@@ -406,7 +405,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcAllThreeReasons)
     end
 
-    test "compiles with wildcard-only form (D-06 wildcard)" do
+    test "compiles with wildcard-only form" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcWildcardOnly do
         use Eclipse.Plugin, name: :oc_wildcard_only, deps: []
@@ -426,7 +425,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcWildcardOnly)
     end
 
-    test "compiles with bound-variable wildcard (D-08 var-name preservation)" do
+    test "compiles with bound-variable wildcard (reason var-name preservation)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcBoundVar do
         use Eclipse.Plugin, name: :oc_bound_var, deps: []
@@ -446,7 +445,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcBoundVar)
     end
 
-    test "compiles with mixed literal + wildcard (D-07 ordering)" do
+    test "compiles with mixed literal + wildcard (clause ordering)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcMixedOrder do
         use Eclipse.Plugin, name: :oc_mixed_order, deps: []
@@ -469,13 +468,13 @@ defmodule Eclipse.Plugin.OnCancelledTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Runtime handle_info dispatch tests (UAT-1, UAT-2, D-07, D-08)
+  # Runtime handle_info dispatch tests
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled — runtime handle_info dispatch (UAT-1, UAT-2)" do
+  describe "oc_on_cancelled — runtime handle_info dispatch" do
     alias Eclipse.TestPlugin.OnCancelledLengthN
 
-    test "each of the three SPEC-locked reasons routes to its matching per-def clause (UAT-1)" do
+    test "each of the three SPEC-locked reasons routes to its matching per-def clause" do
       {:ok, pid} = GenServer.start_link(OnCancelledLengthN, target: self())
 
       try do
@@ -495,7 +494,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       end
     end
 
-    test "absent reason coverage falls through to SPEC Req. 10 no-op (UAT-2)" do
+    test "absent reason coverage falls through to SPEC Req. 10 no-op" do
       # Inline fixture with ONLY :cancel_on covered — no module-default.
       # Sending :idle_timeout should be silently absorbed.
       Code.eval_string("""
@@ -527,12 +526,12 @@ defmodule Eclipse.Plugin.OnCancelledTest do
             Process.sleep(30)
           end)
 
-        # WR-03 (review iter 2): targeted refutes for each per-def discriminator
-        # this test cares about, not `refute_receive _, 50`. The wildcard form
-        # fires on ANY incidental message (Registry notifications, :DOWN,
-        # OTP :EXIT, etc.) and produces spurious failures. The intent is
-        # specifically "the SPEC Req. 10 no-op silently absorbs the unmatched
-        # :idle_timeout, so no `:per_def_*` discriminator arrives".
+        # Targeted refutes for each per-def discriminator this test cares about,
+        # not `refute_receive _, 50`. The wildcard form fires on ANY incidental
+        # message (Registry notifications, :DOWN, OTP :EXIT, etc.) and produces
+        # spurious failures. The intent is specifically "the SPEC Req. 10 no-op
+        # silently absorbs the unmatched :idle_timeout, so no `:per_def_*`
+        # discriminator arrives".
         refute_receive :per_def_cancel_on, 50
         refute_receive :per_def_idle_timeout, 50
         refute_receive :per_def_absolute_timeout, 50
@@ -551,7 +550,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcPartialCoverage)
     end
 
-    test "bound-variable wildcard binds to message reason (D-08)" do
+    test "bound-variable wildcard binds to message reason" do
       # Fixture with bound-variable wildcard forwarding the reason atom.
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcBoundVarRuntime do
@@ -585,7 +584,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcBoundVarRuntime)
     end
 
-    test "literal-atom clause is NOT shadowed by a wildcard authored before it (D-07 ordering)" do
+    test "literal-atom clause is NOT shadowed by a wildcard authored before it" do
       # Fixture with wildcard first, then :cancel_on literal.
       # The macro reorders: literal-atom first, wildcard last.
       # So :cancel_on → literal clause fires → :literal_run NOT :wildcard_run.
@@ -615,7 +614,7 @@ defmodule Eclipse.Plugin.OnCancelledTest do
 
       try do
         send(pid, {:chain_cancelled, :on_osoe, :cancel_on})
-        # D-07: literal-atom clause emitted first → :cancel_on hits literal clause
+        # literal-atom clause emitted first → :cancel_on hits literal clause
         assert_receive :literal_run, 100
         refute_receive :wildcard_run, 50
       after
@@ -667,13 +666,13 @@ defmodule Eclipse.Plugin.OnCancelledTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Backward compatibility (UAT-6, D-17)
+  # Coexistence with hand-written handle_info
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled — backward compatibility with hand-written handle_info (UAT-6, D-17)" do
+  describe "oc_on_cancelled — coexistence with hand-written handle_info" do
     test "hand-written handle_info({:chain_cancelled, ...}) clause matches AHEAD of macro-injected clause" do
-      # D-17: author-defined handle_info clauses match BEFORE the macro-injected
-      # ones because they live in the module body and compile before __before_compile__/1
+      # Author-defined handle_info clauses match BEFORE the macro-injected ones
+      # because they live in the module body and compile before __before_compile__/1
       # appends the generated clauses. This test verifies the hand-written clause
       # fires and the macro-injected oc_on_cancelled clause does NOT fire for the
       # same chain_id + reason combination.
@@ -725,11 +724,11 @@ defmodule Eclipse.Plugin.OnCancelledTest do
       :code.delete(Eclipse.TestPlugin.OcD17BackwardCompat)
     end
 
-    test "existing Phase 6.1 ChainCancelOn fixture compiles and handles chain_cancelled unchanged (D-17)" do
-      # D-17 / UAT-6 regression: the existing hand-written-clause fixtures from
-      # Phase 6.1 must still work. ChainCancelOn uses a hand-written handle_info
-      # clause; oc_on_cancelled does NOT appear in that fixture. Verifies that
-      # Plan 02's splice does not break non-decorator plugins.
+    test "ChainCancelOn fixture compiles and handles chain_cancelled unchanged" do
+      # The hand-written-clause fixtures must still work. ChainCancelOn uses a
+      # hand-written handle_info clause; oc_on_cancelled does NOT appear in that
+      # fixture. Verifies that the handle_info splice does not break
+      # non-decorator plugins.
       {:ok, pid} =
         GenServer.start_link(Eclipse.TestPlugin.ChainCancelOn, target: self())
 

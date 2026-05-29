@@ -3,8 +3,8 @@ defmodule Eclipse.PluginRegistry do
   Named Registry for Eclipse plugin process lookup.
 
   Keys: plugin module atoms. Values: module atom (for dispatch).
-  `:duplicate` — allows crash-restart without registration race (RESEARCH.md Pitfall 2).
-  `:read_concurrency` — Phase 5/7 consumers read from any process.
+  `:duplicate` — allows crash-restart without registration race.
+  `:read_concurrency` — consumers read from any process.
 
   ## Registry dual-pattern
 
@@ -19,8 +19,8 @@ defmodule Eclipse.PluginRegistry do
      lifecycle notifications. Because keys are `:duplicate`, all registered entries are
      visible regardless of key value.
 
-  These two patterns coexist in the same table without conflict. Phase 5 uses pattern 1
-  for targeted per-plugin dispatch; Phase 7 uses pattern 2 for PubSub broadcasting.
+  These two patterns coexist in the same table without conflict. Pattern 1
+  drives targeted per-plugin dispatch; pattern 2 drives PubSub broadcasting.
   """
 
   def child_spec(_opts) do

@@ -39,7 +39,7 @@ defmodule Eclipse.LineBufferTest do
     assert hd(units2).raw_text == "partial line"
   end
 
-  # -- ANSI stripping (D-03) --
+  # -- ANSI stripping --
   test "strips ANSI from stripped_text, preserves in raw_text" do
     {_state, [unit]} =
       Eclipse.LineBuffer.feed(%Eclipse.LineBuffer{}, "\e[31mRed text\e[0m\r\n")
@@ -87,7 +87,7 @@ defmodule Eclipse.LineBufferTest do
     assert match?(%Eclipse.Segment{}, hd(units))
   end
 
-  # -- buffer overflow guard (T-02-03-02) --
+  # -- buffer overflow guard --
   test "buffer exceeding 64KB with no \\r\\n truncates oldest bytes" do
     # Send 65536 bytes with no \r\n — should truncate to last 65535 bytes
     overflow = :binary.copy(<<0x61>>, 65_536)

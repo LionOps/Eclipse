@@ -1,6 +1,6 @@
 defmodule Eclipse.Plugins.Ping do
   @moduledoc """
-  Built-in `Eclipse.Ping` / `Eclipse.Pong` smoke-test plugin (Phase 6 — D-12).
+  Built-in `Eclipse.Ping` / `Eclipse.Pong` smoke-test plugin.
 
   This is the canonical worked example for the bidirectional `Eclipse.*` GMCP
   primitive. Every future `Eclipse.Plugin.*` / `Eclipse.Trigger.*` /
@@ -27,11 +27,11 @@ defmodule Eclipse.Plugins.Ping do
           → encode + write to state.client_socket
     Mudlet <--[GMCP `Eclipse.Pong {ts: <ms>}`]-- proxy
 
-  Dependencies traversed: Plan 02 (Segment.gmcp/3 + :terminator),
-  Plan 04A (bidirectional dispatcher, 6 direction-tagged buckets), Plan 04B
-  (5-tuple notify + cursor advance machinery for chain markers), Plan 05
-  (`oc_match` decorator + auto-injected arity-4 handle_info), Plan 06
-  (client-direction TelnetParser → GmcpParser path AND ConnectionHandler.inject/2).
+  Subsystems exercised end-to-end: `Segment.gmcp/3` (+ `:terminator`), the
+  bidirectional dispatcher (6 direction-tagged buckets), the 5-tuple notify +
+  cursor-advance machinery for chain markers, the `oc_match` decorator (+
+  auto-injected arity-4 handle_info), and the client-direction TelnetParser →
+  GmcpParser path plus `ConnectionHandler.inject/2`.
   """
   use Eclipse.Plugin, name: :eclipse_ping, deps: []
 
@@ -46,8 +46,8 @@ defmodule Eclipse.Plugins.Ping do
   @doc """
   Handle a client-emitted `Eclipse.Ping {}` GMCP package. Constructs a
   `Segment.gmcp("Eclipse.Pong", %{ts: <ms>}, :server)` reply and routes it
-  to the client socket via `ConnectionHandler.inject/2` (D-10/D-11 — raw
-  write, bypasses the middleware chain).
+  to the client socket via `ConnectionHandler.inject/2` (raw write — bypasses
+  the middleware chain).
 
   Returns `{:ok, state}` so the auto-injected `handle_info` clause stays
   happy. State is unchanged — Ping carries no per-connection memory in v1.
@@ -62,6 +62,6 @@ defmodule Eclipse.Plugins.Ping do
   # Defensive: if conn_pid is nil (test scaffolding or future direct invocation),
   # skip the inject. Avoids crashing the plugin GenServer on an unexpected
   # dispatch shape — the trigger_match envelope always carries a real conn_pid
-  # in production (notify/4 in Plan 04B passes self() from the conn process).
+  # in production (the dispatcher's notify/4 passes self() from the conn process).
   def on_ping(_captures, _seg, nil, state), do: {:ok, state}
 end

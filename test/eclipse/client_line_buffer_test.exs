@@ -1,6 +1,5 @@
-# Phase 6 Plan 03 un-skips these describes — Eclipse.LineBuffer now carries a
-# :source field (D-06) and emits client-direction segments with their observed
-# terminator captured on Segment.terminator (D-07).
+# Eclipse.LineBuffer carries a :source field and emits client-direction
+# segments with their observed terminator captured on Segment.terminator.
 defmodule Eclipse.ClientLineBufferTest do
   use ExUnit.Case, async: true
 

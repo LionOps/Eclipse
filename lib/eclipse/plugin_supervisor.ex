@@ -7,14 +7,14 @@ defmodule Eclipse.PluginSupervisor do
 
   `max_restarts: 5, max_seconds: 60` — a plugin crashing more than 5 times in 60
   seconds stops restarting and the supervisor logs the shutdown. This caps runaway
-  restart loops for misbehaving combat plugins (RESEARCH.md T-03-02 / D mitigate).
+  restart loops for misbehaving combat plugins.
 
   ## Child spec override
 
   `start_plugin/2` always passes an explicit child_spec map with `restart: :transient`.
   Do NOT call `DynamicSupervisor.start_child(__MODULE__, {module, opts})` — that uses
-  the module's default `child_spec/1` which has `:permanent` restart (RESEARCH.md
-  Pitfall 1 / Anti-Pattern).
+  the module's default `child_spec/1` which has `:permanent` restart (which would
+  restart a cleanly-stopped plugin).
   """
 
   use DynamicSupervisor
@@ -28,7 +28,7 @@ defmodule Eclipse.PluginSupervisor do
   def init(_opts) do
     # max_restarts: configurable via Application env so tests can set a higher value
     # without changing production behaviour. Default: 5 in 60 seconds (caps runaway
-    # restart loops for misbehaving plugins — T-03-02 / D mitigate).
+    # restart loops for misbehaving plugins).
     # Test env sets a higher limit because crash-safety tests intentionally crash
     # PipelineCrasher and Crasher plugins multiple times across many test cases.
     max_restarts = Application.get_env(:eclipse, :plugin_supervisor_max_restarts, 5)

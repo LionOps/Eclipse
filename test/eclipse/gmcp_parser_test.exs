@@ -43,10 +43,10 @@ defmodule Eclipse.GmcpParserTest do
   end
 
   test "malformed JSON body returns Segment with body: nil (preserves header)" do
-    # Plan 02: parse/1 must NOT raise — malformed JSON falls back to body: nil
-    # so a hostile MUD cannot crash the proxy with bad GMCP. This mirrors the
-    # try/rescue currently in connection_handler.ex but pushes the responsibility
-    # into the parser itself per the threat model T-05.2-02-02 mitigation.
+    # parse/1 must NOT raise — malformed JSON falls back to body: nil so a
+    # hostile MUD cannot crash the proxy with bad GMCP. The parser owns this
+    # responsibility (rather than a try/rescue in connection_handler.ex) per
+    # the threat-model mitigation.
     result = Eclipse.GmcpParser.parse("Char.Vitals {bad json")
     assert %Eclipse.Segment{type: :gmcp} = result
     assert result.header == "Char.Vitals"

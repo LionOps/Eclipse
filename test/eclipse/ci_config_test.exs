@@ -16,48 +16,48 @@ defmodule Eclipse.CiConfigTest do
       assert File.exists?(".github/workflows/ci.yml")
     end
 
-    test "uses erlef/setup-beam@v1 in all three jobs (D-07)" do
+    test "uses erlef/setup-beam@v1 in all three jobs" do
       count = @ci_yml |> String.split("erlef/setup-beam@v1") |> length() |> Kernel.-(1)
       assert count == 3, "expected 3 occurrences of erlef/setup-beam@v1, got #{count}"
     end
 
-    test "pins Elixir 1.19 (D-07)" do
+    test "pins Elixir 1.19" do
       assert String.contains?(@ci_yml, "elixir-version: '1.19'")
     end
 
-    test "pins OTP 28 (D-07)" do
+    test "pins OTP 28" do
       assert String.contains?(@ci_yml, "otp-version: '28'")
     end
 
-    test "test job runs mix test --include benchmark --cover (D-04, Phase 05.2 Plan 01)" do
+    test "test job runs mix test --include benchmark --cover" do
       assert String.contains?(@ci_yml, "mix test --include benchmark --cover")
     end
 
-    test "quality job runs mix format --check-formatted (D-01)" do
+    test "quality job runs mix format --check-formatted" do
       assert String.contains?(@ci_yml, "mix format --check-formatted")
     end
 
-    test "quality job runs mix credo --strict (D-01)" do
+    test "quality job runs mix credo --strict" do
       assert String.contains?(@ci_yml, "mix credo --strict")
     end
 
-    test "dialyzer job runs mix dialyzer --format github (D-01)" do
+    test "dialyzer job runs mix dialyzer --format github" do
       assert String.contains?(@ci_yml, "mix dialyzer --format github")
     end
 
-    test "PLT split-cache uses actions/cache/restore@v4 (D-02)" do
+    test "PLT split-cache uses actions/cache/restore@v4" do
       assert String.contains?(@ci_yml, "actions/cache/restore@v4")
     end
 
-    test "PLT split-cache uses actions/cache/save@v4 (D-02)" do
+    test "PLT split-cache uses actions/cache/save@v4" do
       assert String.contains?(@ci_yml, "actions/cache/save@v4")
     end
 
-    test "PLT save key uses github.run_id for uniqueness per run (D-02)" do
+    test "PLT save key uses github.run_id for uniqueness per run" do
       assert String.contains?(@ci_yml, "github.run_id")
     end
 
-    test "push trigger is limited to main branch (D-05, D-06)" do
+    test "push trigger is limited to main branch" do
       assert String.contains?(@ci_yml, "branches: [main]")
     end
 
@@ -81,15 +81,15 @@ defmodule Eclipse.CiConfigTest do
   # ---------------------------------------------------------------------------
 
   describe "mix.exs" do
-    test "declares dialyxir dependency (D-01)" do
+    test "declares dialyxir dependency" do
       assert String.contains?(@mix_exs, "dialyxir")
     end
 
-    test "declares credo dependency (D-01)" do
+    test "declares credo dependency" do
       assert String.contains?(@mix_exs, "credo")
     end
 
-    test "configures plt_core_path for PLT caching (D-02)" do
+    test "configures plt_core_path for PLT caching" do
       assert String.contains?(@mix_exs, "plt_core_path")
     end
   end
@@ -99,19 +99,19 @@ defmodule Eclipse.CiConfigTest do
   # ---------------------------------------------------------------------------
 
   describe ".credo.exs" do
-    test "file exists (D-03)" do
+    test "file exists" do
       assert File.exists?(".credo.exs")
     end
 
-    test "CyclomaticComplexity is disabled for FSM patterns (D-03)" do
+    test "CyclomaticComplexity is disabled for FSM patterns" do
       assert String.contains?(@credo_exs, "CyclomaticComplexity")
     end
 
-    test "Nesting check is disabled for FSM patterns (D-03)" do
+    test "Nesting check is disabled for FSM patterns" do
       assert String.contains?(@credo_exs, "Nesting")
     end
 
-    test "FunctionArity check is disabled for FSM patterns (D-03)" do
+    test "FunctionArity check is disabled for FSM patterns" do
       assert String.contains?(@credo_exs, "FunctionArity")
     end
   end

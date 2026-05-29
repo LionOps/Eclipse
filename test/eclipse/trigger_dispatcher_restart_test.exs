@@ -1,12 +1,12 @@
 defmodule Eclipse.Middleware.TriggerDispatcherRestartTest do
   @moduledoc """
-  Phase 05.3 CR-03 regression — when Eclipse.Middleware.TriggerDispatcher
-  crashes, the BEAM heir-transfers each of :eclipse_triggers_line / _prompt /
-  _gmcp to Eclipse.PluginManager. The supervisor then restarts the dispatcher;
-  its handle_continue(:create_tables, _) must coordinate with PluginManager
-  so it never calls :ets.delete(name) on a public table it does not own.
+  Regression — when Eclipse.Middleware.TriggerDispatcher crashes, the BEAM
+  heir-transfers each of :eclipse_triggers_line / _prompt / _gmcp to
+  Eclipse.PluginManager. The supervisor then restarts the dispatcher; its
+  handle_continue(:create_tables, _) must coordinate with PluginManager so it
+  never calls :ets.delete(name) on a public table it does not own.
 
-  On the unfixed code this test fails because:
+  Without that coordination the cycle is:
     1. The new dispatcher's :ets.delete/1 on a non-owned :public :set table
        raises :badarg.
     2. The supervisor restarts; the cycle repeats.
@@ -15,8 +15,8 @@ defmodule Eclipse.Middleware.TriggerDispatcherRestartTest do
     4. Eclipse.Triggers.register/1 calls GenServer.call(Eclipse.Middleware.TriggerDispatcher, ...)
        which exits with :noproc.
 
-  On the Plan 03-fixed code (D-08 sync coordination via
-  GenServer.call(Eclipse.PluginManager, {:drop_inherited_table, name})), the
+  With sync coordination via
+  GenServer.call(Eclipse.PluginManager, {:drop_inherited_table, name}), the
   new dispatcher comes up cleanly with empty tables and register/1 succeeds.
   """
   use ExUnit.Case, async: false
@@ -26,7 +26,7 @@ defmodule Eclipse.Middleware.TriggerDispatcherRestartTest do
   @moduletag :unit
   @moduletag :cr03_regression
 
-  test "CR-03: killed TriggerDispatcher restarts cleanly; post-restart Triggers.register/1 returns {:ok, _}" do
+  test "killed TriggerDispatcher restarts cleanly; post-restart Triggers.register/1 returns {:ok, _}" do
     original_pid = Process.whereis(TriggerDispatcher)
 
     assert is_pid(original_pid),
@@ -37,15 +37,15 @@ defmodule Eclipse.Middleware.TriggerDispatcherRestartTest do
     Process.exit(original_pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^original_pid, :killed}, 2_000
 
-    # Poll until a NEW pid is registered. On the unfixed code this either
-    # never happens (supervisor exhausts max_restarts) or it happens but
-    # subsequent register/1 calls fail because the new dispatcher's tables
-    # are missing.
+    # Poll until a NEW pid is registered. A heir/transfer race would either
+    # prevent this (supervisor exhausts max_restarts) or let it happen but
+    # make subsequent register/1 calls fail because the new dispatcher's
+    # tables are missing.
     new_pid = wait_for_new_dispatcher(original_pid)
 
     assert is_pid(new_pid),
            "supervisor failed to restart TriggerDispatcher within timeout — " <>
-             "CR-03: heir/transfer race causes restart-loop exhaustion"
+             "heir/transfer race causes restart-loop exhaustion"
 
     assert new_pid != original_pid
     assert Process.alive?(new_pid)
@@ -57,7 +57,7 @@ defmodule Eclipse.Middleware.TriggerDispatcherRestartTest do
     _state = :sys.get_state(new_pid)
 
     # The deliverable assertion: a fresh register call against the new
-    # dispatcher succeeds. On the unfixed code one of these is true:
+    # dispatcher succeeds. A broken restart path would show one of:
     #   * the new dispatcher crashed during handle_continue and Process.whereis
     #     returns nil (so GenServer.call exits with :noproc), OR
     #   * the tables don't exist (so :ets.insert_new in handle_call({:register, _})

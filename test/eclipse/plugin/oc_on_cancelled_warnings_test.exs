@@ -1,14 +1,12 @@
 defmodule Eclipse.Plugin.OnCancelledWarningsTest do
   @moduledoc """
-  Phase 6.3 HUMAN-UAT Test 1 / REVIEW WR-02 verification — proves the
-  macro-generated `handle_info` clause does NOT warn
+  Proves the macro-generated `handle_info` clause does NOT warn
   `variable "reason" is unused` under `mix compile --warnings-as-errors --force`
   when the user's body does not reference the bound variable.
 
-  Complements the existing `Code.eval_string`-based tests in
-  `oc_on_cancelled_test.exs` (which cannot catch this warning because
-  `Code.eval_string` does not propagate `--warnings-as-errors` to in-test
-  eval'd modules).
+  Complements the `Code.eval_string`-based tests in `oc_on_cancelled_test.exs`
+  (which cannot catch this warning because `Code.eval_string` does not
+  propagate `--warnings-as-errors` to in-test eval'd modules).
 
   Each test:
   1. Synthesizes a minimal mix project in a unique `System.tmp_dir!()`
@@ -28,13 +26,11 @@ defmodule Eclipse.Plugin.OnCancelledWarningsTest do
 
   @moduletag :warnings_check
 
-  # WR-02 / 06.3-HUMAN-UAT Test 1: bound-variable wildcard, body does NOT
-  # reference the bound variable. Before the macro fix, this emitted
-  # `warning: variable "reason" is unused` from the synthesized
-  # `handle_info({:chain_cancelled, _, reason}, state)` clause and failed
-  # under `--warnings-as-errors`. After the fix, the macro wraps the body
-  # with `_ = reason; <body>` so the warning is suppressed while the
-  # binding name remains `reason` in the head pattern (D-08 preserved).
+  # Bound-variable wildcard, body does NOT reference the bound variable. The
+  # macro wraps the body with `_ = reason; <body>` so no
+  # `variable "reason" is unused` warning is emitted from the synthesized
+  # `handle_info({:chain_cancelled, _, reason}, state)` clause, while the
+  # binding name remains `reason` in the head pattern (var-name preserved).
   @tag :wr_02
   test "per-def oc_on_cancelled with bound-variable wildcard compiles cleanly under --warnings-as-errors when body does not reference the bound variable" do
     fixture = ~S"""
@@ -66,13 +62,13 @@ defmodule Eclipse.Plugin.OnCancelledWarningsTest do
            "Expected no warnings-treated-as-errors line but got:\n#{output}"
   end
 
-  # D-08 preservation: when the body DOES reference the bound `reason`
+  # Var-name preservation: when the body DOES reference the bound `reason`
   # variable by name, the wrap (`_ = reason; <body>`) must NOT shadow the
   # binding — `reason` remains in scope inside the body and resolves to the
   # value bound in the def head pattern. Asserts the binding name is not
   # mangled to `_reason` or otherwise.
   @tag :wr_02
-  test "D-08 var-name preservation — body that references the bound reason variable still compiles cleanly" do
+  test "var-name preservation — body that references the bound reason variable still compiles cleanly" do
     fixture = ~S"""
     defmodule EclipseWarnTest.Fixture2 do
       use Eclipse.Plugin, name: :ew_fixture_2, deps: []
@@ -95,7 +91,7 @@ defmodule Eclipse.Plugin.OnCancelledWarningsTest do
     {output, exit_code} = compile_with_warnings_as_errors(temp_dir)
 
     assert exit_code == 0,
-           "Expected clean compile under --warnings-as-errors (D-08 preservation) but got exit code #{exit_code}.\nOutput:\n#{output}"
+           "Expected clean compile under --warnings-as-errors (var-name preservation) but got exit code #{exit_code}.\nOutput:\n#{output}"
 
     refute output =~ "undefined function reason",
            "Expected no 'undefined function reason' error (binding should remain in scope inside body) but got:\n#{output}"
@@ -139,18 +135,17 @@ defmodule Eclipse.Plugin.OnCancelledWarningsTest do
            "Expected no warnings-treated-as-errors line but got:\n#{output}"
   end
 
-  # WR-01: a body that references NEITHER `reason` NOR `state` must also
-  # compile cleanly under `--warnings-as-errors`. The def head unhygienically
-  # binds BOTH `reason` (when written as a bare var) AND `state` via
-  # `var!(state)`. The prior WR-02 fix only suppressed the `reason` unused
-  # warning; an author writing `:cancel_on -> :ok` (literal-atom reason with
-  # a state-free body) hit the same compile failure for `state` unused.
-  # The follow-up extends `wrap_unused_reason_ast/2` to ALWAYS prepend
-  # `_ = var!(state)`, suppressing the state-side warning regardless of
-  # reason shape. This fixture uses a literal-atom reason so neither variable
-  # is referenced by the body — exercising the state-side wrap in isolation.
+  # A body that references NEITHER `reason` NOR `state` must also compile
+  # cleanly under `--warnings-as-errors`. The def head unhygienically binds
+  # BOTH `reason` (when written as a bare var) AND `state` via `var!(state)`.
+  # An author writing `:cancel_on -> :ok` (literal-atom reason with a
+  # state-free body) would otherwise hit a compile failure for `state` unused.
+  # `wrap_unused_reason_ast/2` ALWAYS prepends `_ = var!(state)`, suppressing
+  # the state-side warning regardless of reason shape. This fixture uses a
+  # literal-atom reason so neither variable is referenced by the body —
+  # exercising the state-side wrap in isolation.
   @tag :wr_01
-  test "literal-atom reason with body that references neither reason nor state compiles cleanly under --warnings-as-errors (WR-01)" do
+  test "literal-atom reason with body that references neither reason nor state compiles cleanly under --warnings-as-errors" do
     fixture = ~S"""
     defmodule EclipseWarnTest.Fixture4 do
       use Eclipse.Plugin, name: :ew_fixture_4, deps: []
@@ -171,7 +166,7 @@ defmodule Eclipse.Plugin.OnCancelledWarningsTest do
     {output, exit_code} = compile_with_warnings_as_errors(temp_dir)
 
     assert exit_code == 0,
-           "Expected clean compile under --warnings-as-errors (WR-01: body uses neither reason nor state) but got exit code #{exit_code}.\nOutput:\n#{output}"
+           "Expected clean compile under --warnings-as-errors (body uses neither reason nor state) but got exit code #{exit_code}.\nOutput:\n#{output}"
 
     refute output =~ ~s|variable "state" is unused|,
            "Expected no 'variable \"state\" is unused' warning but got:\n#{output}"
@@ -233,16 +228,14 @@ defmodule Eclipse.Plugin.OnCancelledWarningsTest do
   # fixtures as a transitive cost, adding multi-second compile time per
   # test and risking warnings from test-support code surfacing as if they
   # came from the fixture. This is a pure compile-warning check, so `dev`
-  # is the correct env (IN-01 fix).
+  # is the correct env.
   defp compile_with_warnings_as_errors(temp_dir) do
-    # IN-08 fix: capture deps.get exit code and raise with a helpful message
-    # on failure. Previously the exit code was discarded (`_ = System.cmd(...)`);
-    # if `deps.get` failed (no network, missing ~/.hex/, corporate proxy), the
-    # subsequent `mix compile` failed with "module Eclipse not available" and
-    # the test author debugged the wrong layer. Surface the real root cause
-    # by asserting on the deps.get exit code with the captured output, so a
-    # network/cache failure produces an explicit diagnostic pointing at the
-    # right layer instead of a misleading "module Eclipse not available".
+    # Capture the deps.get exit code and raise with a helpful message on
+    # failure. If the exit code were discarded and `deps.get` failed (no
+    # network, missing ~/.hex/, corporate proxy), the subsequent `mix compile`
+    # would fail with "module Eclipse not available" — pointing the test
+    # author at the wrong layer. Surface the real root cause by asserting on
+    # the deps.get exit code with the captured output.
     {deps_output, deps_exit_code} =
       System.cmd("mix", ["deps.get"],
         cd: temp_dir,

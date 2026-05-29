@@ -1,16 +1,14 @@
-# Phase 6 Plan 04B — STR-05 chain dispatcher contract.
+# STR-05 chain dispatcher contract.
 #
-# Wave 0 RED scaffold (Plan 01) is now un-skipped: Plan 04B's runtime cursor
-# advance machinery is in place, the L-1 try/rescue mask in setup is removed,
-# and the 5-tuple notify envelope is asserted directly via assert_receive (no
-# plugin.ex routing — verify-suite plugin.ex independence per Plan 04B Step 7).
+# The runtime cursor-advance machinery threads the 5-tuple notify envelope,
+# asserted directly via assert_receive (no plugin.ex routing).
 #
-# Phase 6 Task 2 amendment — chain steps now carry an `:step_name`
-# atom field and the dispatcher threads it onto every constructed Frame.
-# `MatchContext.merged` is step-keyed `%{step_name => %{capture_key => value}}`.
-# The `step/4` test helper auto-derives the step_name (`:match`, `:then_1`,
-# `:then_maybe_1`, `:then_2`, ...) based on declaration order; explicit
-# overrides flow through `register_chain` step records' `:step_name` fields.
+# Chain steps carry a `:step_name` atom field and the dispatcher threads it
+# onto every constructed Frame. `MatchContext.merged` is step-keyed
+# `%{step_name => %{capture_key => value}}`. The `step/4` test helper
+# auto-derives the step_name (`:match`, `:then_1`, `:then_maybe_1`, `:then_2`,
+# ...) based on declaration order; explicit overrides flow through
+# `register_chain` step records' `:step_name` fields.
 defmodule Eclipse.ChainDispatcherTest do
   use ExUnit.Case, async: false
 
@@ -20,10 +18,9 @@ defmodule Eclipse.ChainDispatcherTest do
   @moduletag :chain_dispatcher
 
   setup do
-    # L-1 (REVIEWS) — Plan 04B production code creates the cursor +
-    # cursor-index ETS tables in handle_continue(:create_tables, _), so the
-    # Plan 01 try/rescue scaffold mask is no longer needed. Real errors here
-    # should crash the test (ExUnit fail-fast).
+    # Production code creates the cursor + cursor-index ETS tables in
+    # handle_continue(:create_tables, _). Real errors here should crash the
+    # test (ExUnit fail-fast).
     :ok = ensure_tables_ready()
 
     Enum.each(
@@ -75,11 +72,10 @@ defmodule Eclipse.ChainDispatcherTest do
     end)
   end
 
-  # Decision G-05 (Plan 08, Phase 6.1) hardening: `:timeout` accumulator +
-  # explicit `Process.sleep/1` reducer body. Misses surface as `MatchError`
-  # on `assert :ok = wait_until(...)` instead of vacuous pass. Callers pass
-  # a 0-arity predicate; result is `:ok` (condition became truthy within
-  # 500ms / 50 × 10ms) or `:timeout`.
+  # `:timeout` accumulator + explicit `Process.sleep/1` reducer body. Misses
+  # surface as `MatchError` on `assert :ok = wait_until(...)` instead of a
+  # vacuous pass. Callers pass a 0-arity predicate; result is `:ok` (condition
+  # became truthy within 500ms / 50 × 10ms) or `:timeout`.
   defp wait_until(fun) do
     Enum.reduce_while(1..50, :timeout, fn _, _ ->
       if fun.() do
@@ -96,10 +92,10 @@ defmodule Eclipse.ChainDispatcherTest do
   defp line_seg(text), do: Segment.line(text, text)
   defp prompt_seg(text), do: Segment.prompt(text, text)
 
-  # Build a chain step. Plan 04B's cursor advance reads `:kind`, `:source`,
-  # `:pattern`, and `:modifiers` from each step. Task 2 amendment adds
-  # `:step_name` — set explicitly via the keyword (last) arg; auto-derivation
-  # for default cases is applied in `register_chain` below.
+  # Build a chain step. The cursor advance reads `:kind`, `:source`,
+  # `:pattern`, and `:modifiers` from each step. `:step_name` is set explicitly
+  # via the keyword (last) arg; auto-derivation for default cases is applied in
+  # `register_chain` below.
   defp step(kind, source, pattern, modifiers \\ %{}, step_name \\ nil) do
     %{
       kind: kind,
@@ -115,13 +111,11 @@ defmodule Eclipse.ChainDispatcherTest do
   # kind so far. This mirrors the macro's auto-derivation rule (see
   # `Eclipse.Plugin.assign_step_names!/1`).
   #
-  # WR-02 fix — the prior `acc.first?` flag implementation did not flip
-  # `first?` to `false` when the user supplied an explicit `step_name` on
-  # the FIRST step, which would cause the SECOND step (if auto-derived)
-  # to be assigned `:match` instead of `:<kind>_1`. Mirror the macro's
-  # `Enum.with_index` + `idx == 0` pattern (Eclipse.Plugin.assign_step_names!/1
-  # plugin.ex line 1630-1647), which is robust against any explicit-name
-  # override on any position.
+  # Uses the macro's `Enum.with_index` + `idx == 0` pattern
+  # (Eclipse.Plugin.assign_step_names!/1), which is robust against an
+  # explicit-name override on any position — including an explicit `step_name`
+  # on the FIRST step (the second step still auto-derives to `:<kind>_1`, not
+  # `:match`).
   defp assign_step_names(steps) do
     {assigned, _counts} =
       steps
@@ -158,7 +152,7 @@ defmodule Eclipse.ChainDispatcherTest do
       reset_on_prompt: Keyword.get(opts, :reset_on_prompt, true),
       handler_fn: Keyword.get(opts, :handler_fn, :on_match),
       notify: Keyword.get(opts, :notify, self()),
-      # Phase 6.1 — chain-level controls. cancel_on is a list of
+      # — chain-level controls. cancel_on is a list of
       # `%{source: atom(), pattern: Regex.t() | binary(), modifiers: %{}}`
       # entries (same shape as a step minus :kind / :step_name); timer
       # values are pos_integer() | nil.
@@ -171,8 +165,8 @@ defmodule Eclipse.ChainDispatcherTest do
     chain
   end
 
-  # Phase 6.1 Plan 04 — cancel_on entry constructor for tests. Mirrors the
-  # compile-time shape emitted by Eclipse.Plugin's cancel_on/1 macro:
+  # cancel_on entry constructor for tests. Mirrors the compile-time shape
+  # emitted by Eclipse.Plugin's cancel_on/1 macro:
   # `%{source: source, pattern: pattern, modifiers: %{}}`. Used in the
   # cancel_on integration tests below.
   defp cancel_entry(source, pattern)
@@ -393,9 +387,9 @@ defmodule Eclipse.ChainDispatcherTest do
     # shape because registration rejects it before it can reach the
     # dispatcher's effect-on-terminator branch.
 
-    test "HI-01 — :replace closure that raises is rescued; segment unchanged + warning logged" do
-      # Symmetric to the trigger-path HI-01 test in trigger_dispatcher_test.
-      # apply_chain_effect/3 for {:replace, fun} now wraps the closure in
+    test ":replace closure that raises is rescued; segment unchanged + warning logged" do
+      # Symmetric to the trigger-path test in trigger_dispatcher_test.
+      # apply_chain_effect/3 for {:replace, fun} wraps the closure in
       # try/rescue. A raising user closure logs a warning and forwards the
       # segment unchanged rather than crashing the dispatcher caller.
       register_chain(
@@ -439,7 +433,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  # --- Req. 5 — prompt-boundary reset (Phase 6.x prompt-as-flush) -----------
+  # --- Req. 5 — prompt-boundary reset (Prompt-as-flush) -----------
 
   describe "Req. 5 — prompt-boundary reset (prompt-as-flush)" do
     test "prompt with accumulated frames FIRES the chain handler before clearing the cursor" do
@@ -563,9 +557,9 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  # --- Req. 1 — @then_maybe state machine (M-1) -----------------------------
+  # --- Req. 1 — @then_maybe state machine ------------------------------------
 
-  describe "Req. 1 — @then_maybe state machine (M-1)" do
+  describe "Req. 1 — @then_maybe state machine" do
     test "Case 1 — maybe step matches: cursor advances by 1, frame appended" do
       register_chain(
         id: :m_case1,
@@ -693,7 +687,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  # --- Task 2 amendment — step-keyed merged + Frame.step -------------------
+  # --- step-keyed merged + Frame.step ----------------------------------------
 
   describe "step-keyed MatchContext" do
     test "Frame on every constructed frame carries :step (auto-derived from kind+order)" do
@@ -826,7 +820,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  # --- cursor_count observability (REVIEWS — opencode + gemini) -------------
+  # --- cursor_count observability --------------------------------------------
 
   describe "cursor_count observability" do
     test "cursor inserted on first-step match increments count_cursors/0" do
@@ -861,13 +855,12 @@ defmodule Eclipse.ChainDispatcherTest do
       assert TriggerDispatcher.count_cursors() == 0
     end
 
-    test "HI-04 — owner :DOWN sweeps cursors for that owner's chains" do
-      # Pre-fix the owner-DOWN branch dropped chain skeletons but left
-      # cursor rows for those chains hanging until the conn pid died too.
-      # HI-04 adds the targeted cursor sweep. Driver: spawn an OWNER task
-      # that registers a 2-step chain, advance the cursor partway from the
-      # CONN task (a separate unlinked process so we can verify the cursor
-      # row exists), kill the OWNER, confirm the cursor row is gone.
+    test "owner :DOWN sweeps cursors for that owner's chains" do
+      # The owner-DOWN branch runs a targeted cursor sweep: dropping a chain
+      # skeleton also removes any cursor rows for that chain. Driver: spawn an
+      # OWNER task that registers a 2-step chain, advance the cursor partway
+      # from the CONN task (a separate unlinked process so we can verify the
+      # cursor row exists), kill the OWNER, confirm the cursor row is gone.
       parent = self()
 
       {:ok, owner_pid} =
@@ -906,10 +899,9 @@ defmodule Eclipse.ChainDispatcherTest do
       assert_receive {:cursor_written, ^conn_pid}, 1_000
 
       # Cursor row for {conn_pid, owner_pid, :hi04_down} must exist now.
-      # Phase 6.1 SPEC Req. 8 / D-03 — cursor row is now 6-tuple (Gap
-      # Closure 2026-05-11); trailing `:_, :_, :_` are deadline_slot +
-      # idle_slot + notify_pid (slots 4/5 are `{corr_ref, sa_ref} | nil`;
-      # slot 6 caches `chain.notify` at insert).
+      # SPEC Req. 8 — cursor row is a 6-tuple; trailing `:_, :_, :_` are
+      # deadline_slot + idle_slot + notify_pid (slots 4/5 are
+      # `{corr_ref, sa_ref} | nil`; slot 6 caches `chain.notify` at insert).
       assert :ok =
                wait_until(fn ->
                  :ets.match(
@@ -919,7 +911,7 @@ defmodule Eclipse.ChainDispatcherTest do
                    []
                end)
 
-      # Kill the owner — HI-04 cursor sweep must run as part of :DOWN.
+      # Kill the owner — the cursor sweep must run as part of :DOWN.
       Process.exit(owner_pid, :kill)
 
       assert :ok =
@@ -931,25 +923,20 @@ defmodule Eclipse.ChainDispatcherTest do
                    []
                end)
 
-      # Skeleton also gone (HI-02 already covers this; assert defensively).
+      # Skeleton also gone (assert defensively).
       assert :ets.lookup(:eclipse_chain_skeletons, {owner_pid, :hi04_down}) == []
 
       send(conn_pid, :die)
     end
 
-    test "HI-03 — concurrent cursor index inserts are race-free (single-key writes)" do
-      # Pre-fix the cursor-index ETS row was a `{conn_pid, MapSet}` tuple.
-      # Two writers (the conn process inline insert and the dispatcher cast)
-      # did read-modify-write on this tuple, racing under
-      # write_concurrency: true; one writer's update could silently clobber
-      # the other's. HI-03 switches the table to ordered_set with key
-      # {conn_pid, owner, chain_id} and no value, so every write is a
+    test "concurrent cursor index inserts are race-free (single-key writes)" do
+      # The cursor-index ETS table is an ordered_set keyed by
+      # {conn_pid, owner, chain_id} with no value, so every write is a
       # single-key operation — no read-modify-write, no race window.
       #
-      # This regression spawns N conn tasks that each start a cursor on
-      # the same chain, then asserts every cursor's index entry is present.
-      # Pre-fix this test was flaky (a few entries would be missing on a
-      # race-affected run); post-fix it must be deterministic.
+      # This spawns N conn tasks that each start a cursor on the same chain,
+      # then asserts every cursor's index entry is present. The single-key
+      # write makes this deterministic regardless of concurrency.
       register_chain(
         id: :hi03_race,
         reset_on_prompt: false,
@@ -992,11 +979,10 @@ defmodule Eclipse.ChainDispatcherTest do
       for pid <- conn_tasks, do: Process.exit(pid, :kill)
     end
 
-    test "HI-04 — Eclipse.Triggers.unregister sweeps cursors for the unregistered chain" do
-      # Pre-fix unregister/2 dropped the chain marker and skeleton but left
-      # active cursor rows on every conn that had advanced into the chain.
-      # HI-04 adds the targeted sweep. The owner is `self()` here so we can
-      # call unregister/2 directly.
+    test "Eclipse.Triggers.unregister sweeps cursors for the unregistered chain" do
+      # unregister/2 drops the chain marker and skeleton AND runs a targeted
+      # sweep of active cursor rows on every conn that had advanced into the
+      # chain. The owner is `self()` here so we can call unregister/2 directly.
       register_chain(
         id: :hi04_unregister,
         reset_on_prompt: false,
@@ -1019,10 +1005,9 @@ defmodule Eclipse.ChainDispatcherTest do
 
       assert_receive {:cursor_written, ^conn_pid}, 1_000
 
-      # Phase 6.1 SPEC Req. 8 / D-03 — cursor row is now 6-tuple (Gap
-      # Closure 2026-05-11); trailing `:_, :_, :_` are deadline_slot +
-      # idle_slot + notify_pid (slots 4/5 are `{corr_ref, sa_ref} | nil`;
-      # slot 6 caches `chain.notify` at insert).
+      # SPEC Req. 8 — cursor row is a 6-tuple; trailing `:_, :_, :_` are
+      # deadline_slot + idle_slot + notify_pid (slots 4/5 are
+      # `{corr_ref, sa_ref} | nil`; slot 6 caches `chain.notify` at insert).
       assert :ok =
                wait_until(fn ->
                  :ets.match(
@@ -1039,7 +1024,7 @@ defmodule Eclipse.ChainDispatcherTest do
                {{conn_pid, self(), :hi04_unregister}, :_, :_, :_, :_, :_}
              ) == []
 
-      # Skeleton also gone (HI-02).
+      # Skeleton also gone.
       assert :ets.lookup(:eclipse_chain_skeletons, {self(), :hi04_unregister}) == []
 
       send(conn_pid, :die)
@@ -1091,17 +1076,15 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  # Phase 6.1 SPEC Req. 8 / D-03 — cursor row is now 6-tuple (Gap Closure
-  # 2026-05-11); trailing `:_, :_, :_` are deadline_slot + idle_slot +
-  # notify_pid (slots 4/5 are `{corr_ref, sa_ref} | nil`; slot 6 caches
-  # `chain.notify` at insert).
+  # SPEC Req. 8 — cursor row is a 6-tuple; trailing `:_, :_, :_` are
+  # deadline_slot + idle_slot + notify_pid (slots 4/5 are
+  # `{corr_ref, sa_ref} | nil`; slot 6 caches `chain.notify` at insert).
 
-  describe "Phase 6.1 — delete_cursor discriminator" do
-    # Review amendment 1 / OpenCode MEDIUM — `delete_cursor/2` returns
-    # `:deleted | :already_deleted` so Plan 05's `:cursor_timeout` handler can
-    # enforce the SPEC Req. 9 single-notification contract under concurrent
-    # interleaving. These tests lock the discriminator semantics before Plan
-    # 05 consumes them.
+  describe "— delete_cursor discriminator" do
+    # `delete_cursor/2` returns `:deleted | :already_deleted` so the
+    # `:cursor_timeout` handler can enforce the SPEC Req. 9 single-notification
+    # contract under concurrent interleaving. These tests lock the
+    # discriminator semantics.
     alias Eclipse.Middleware.TriggerDispatcher.ChainRunner
 
     test ":deleted on a present cursor row (6-tuple shape)" do
@@ -1110,8 +1093,8 @@ defmodule Eclipse.ChainDispatcherTest do
       key = {conn, owner, :discriminator_present}
       ctx = %Eclipse.MatchContext{frames: []}
 
-      # Gap Closure 2026-05-11 — 6-tuple cursor row; slot 6 (notify_pid) is
-      # nil for these discriminator-semantics tests (notify path not exercised).
+      # 6-tuple cursor row; slot 6 (notify_pid) is nil for these
+      # discriminator-semantics tests (notify path not exercised).
       true = :ets.insert(:eclipse_chain_cursors, {key, 2, ctx, nil, nil, nil})
 
       assert :deleted = ChainRunner.delete_cursor(key, :eclipse_chain_cursors)
@@ -1135,8 +1118,8 @@ defmodule Eclipse.ChainDispatcherTest do
       key = {conn, owner, :discriminator_double}
       ctx = %Eclipse.MatchContext{frames: []}
 
-      # Gap Closure 2026-05-11 — 6-tuple cursor row; slot 6 (notify_pid) is
-      # nil for these discriminator-semantics tests (notify path not exercised).
+      # 6-tuple cursor row; slot 6 (notify_pid) is nil for these
+      # discriminator-semantics tests (notify path not exercised).
       true = :ets.insert(:eclipse_chain_cursors, {key, 2, ctx, nil, nil, nil})
 
       assert :deleted = ChainRunner.delete_cursor(key, :eclipse_chain_cursors)
@@ -1144,14 +1127,12 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  describe "Phase 6.1 review amendment 1 — reset_cursors_on_prompt routes through unified delete" do
-    # Gemini MEDIUM — `reset_cursors_on_prompt/5` previously called raw
-    # `:ets.delete/2`, leaking armed timers on prompt-flush of
-    # `reset_on_prompt: true` chains. Plan 03 migrates the site to
-    # `delete_cursor/2` so the unified tuple-aware cancel pre-pass runs.
-    # Plan 03 itself never arms timers (slots are always `nil`), but the
-    # source-level invariant is locked here so Plan 05 inherits a working
-    # cancel path without re-editing the helper.
+  describe "reset_cursors_on_prompt routes through unified delete" do
+    # `reset_cursors_on_prompt/5` routes deletes through `delete_cursor/2` so
+    # the unified tuple-aware cancel pre-pass runs (cancelling any armed timers
+    # on prompt-flush of `reset_on_prompt: true` chains) rather than calling
+    # raw `:ets.delete/2`. The source-level invariant is locked here so the
+    # cancel path stays intact.
 
     test "prompt-flush on a reset_on_prompt: true chain leaves no cursor row" do
       parent = self()
@@ -1193,11 +1174,11 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  describe "Phase 6.1 — cancel_on semantics (Reqs 1, 3, 4, 5, 9)" do
-    # Plan 04 / D-05 — cursor walk gains a 3-arm cond:
+  describe "— cancel_on semantics (Reqs 1, 3, 4, 5, 9)" do
+    # The cursor walk uses a 3-arm cond:
     #   1. is_nil(chain) — skeleton dropped while cursor alive → delete_cursor/2
     #   2. ChainRunner.cancel_match?(chain, seg, ctx) — cancel wins (Req. 5)
-    #   3. true → advance_cursor/10 (existing path)
+    #   3. true → advance_cursor/10 (normal path)
     #
     # SPEC Req. 4 (no-cursor no-op) is preserved by the outer case's `[]` arm:
     # cancel_on patterns are NEVER evaluated when no cursor exists for the
@@ -1380,16 +1361,16 @@ defmodule Eclipse.ChainDispatcherTest do
       assert TriggerDispatcher.count_cursors() == 1
     end
 
-    test "review amendment 2 — is_nil(chain) arm cleans up orphan cursor + sends no notify" do
+    test "is_nil(chain) arm cleans up orphan cursor + sends no notify" do
       # Register a chain with a live cursor, then delete the skeleton row
       # directly from :eclipse_chain_skeletons WITHOUT touching the cursor
       # table. This simulates the post-owner-death window where the
       # dispatcher hasn't yet swept the cursor row.
       #
       # Going through `Eclipse.Triggers.unregister/2` would ALSO sweep the
-      # cursor (HI-04 match_delete site) — defeating the test. The direct
+      # cursor (its match_delete site) — defeating the test. The direct
       # :ets.delete here is the only way to reproduce the orphan-cursor
-      # window the review amendment closes.
+      # window the is_nil(chain) arm closes.
       owner = self()
       chain_id = :p6_1_is_nil_cleanup
 
@@ -1427,8 +1408,8 @@ defmodule Eclipse.ChainDispatcherTest do
       # Drain the {:cursor_deleted, key} cast.
       _ = :sys.get_state(TriggerDispatcher)
 
-      # Review amendment 2 — closes the cursor-leak window where a stale row
-      # would persist between skeleton-drop and the next owner :DOWN sweep.
+      # Closes the cursor-leak window where a stale row would persist between
+      # skeleton-drop and the next owner :DOWN sweep.
       assert :ets.lookup(:eclipse_chain_cursors, key) == [],
              "is_nil(chain) arm should have routed through delete_cursor/2"
 
@@ -1439,10 +1420,10 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  describe "Phase 6.1 — timeout: / idle_timeout: runtime (Reqs 6, 7, 9, 11)" do
-    # Plan 05 runtime tests for timer arming + firing + Req. 11 race
-    # contract + review amendment 3 single-notification gate
-    # (`:deleted | :already_deleted` discriminator).
+  describe "— timeout: / idle_timeout: runtime (Reqs 6, 7, 9, 11)" do
+    # Runtime tests for timer arming + firing + the Req. 11 race contract +
+    # the single-notification gate (`:deleted | :already_deleted`
+    # discriminator).
     alias Eclipse.Middleware.TriggerDispatcher.ChainRunner
 
     # Read the cursor row tuple at `key` directly from ETS. Used by tests
@@ -1456,7 +1437,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 1 (Req. 6) — absolute deadline fires
+    # Req. 6 — absolute deadline fires
     # ------------------------------------------------------------------
     test "Req. 6 — :absolute_timeout fires after `timeout:` ms when terminator does not match" do
       owner = self()
@@ -1492,7 +1473,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 2 (Req. 7) — idle re-arm pushes the fire deadline forward
+    # Req. 7 — idle re-arm pushes the fire deadline forward
     # ------------------------------------------------------------------
     test "Req. 7 — :idle_timeout re-arms on advance; fires ~idle_ms after the last advance, not after cursor start" do
       chain_id = :p6_1_idle_rearm
@@ -1526,7 +1507,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 3 (Req. 7) — idle fires WITHOUT advance
+    # Req. 7 — idle fires WITHOUT advance
     # ------------------------------------------------------------------
     test "Req. 7 — :idle_timeout fires after `idle_timeout:` ms when no advance occurs" do
       chain_id = :p6_1_idle_no_advance
@@ -1547,7 +1528,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 4 — both timers; whichever fires first wins; loser drops silently
+    # both timers; whichever fires first wins; loser drops silently
     # ------------------------------------------------------------------
     test "both timers — shorter (idle) wins; loser's stale message drops silently (Req. 11)" do
       chain_id = :p6_1_both_timers
@@ -1570,13 +1551,13 @@ defmodule Eclipse.ChainDispatcherTest do
 
       # The absolute timer's message arrives at ~200ms; by then the row
       # is gone and the dispatcher's :cursor_timeout handler drops on
-      # the `[]` lookup arm. The review amendment 3 :already_deleted gate
-      # provides a second layer of protection. No duplicate notification.
+      # the `[]` lookup arm. The :already_deleted gate provides a second
+      # layer of protection. No duplicate notification.
       refute_receive {:chain_cancelled, ^chain_id, _}, 200
     end
 
     # ------------------------------------------------------------------
-    # Test 5 (Req. 9) — :absolute_timeout reason atom
+    # Req. 9 — :absolute_timeout reason atom
     # ------------------------------------------------------------------
     test "Req. 9 — :absolute_timeout reason emits exactly {:chain_cancelled, id, :absolute_timeout}" do
       chain_id = :p6_1_abs_reason
@@ -1601,7 +1582,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 6 (Req. 9) — :idle_timeout reason atom
+    # Req. 9 — :idle_timeout reason atom
     # ------------------------------------------------------------------
     test "Req. 9 — :idle_timeout reason emits exactly {:chain_cancelled, id, :idle_timeout}" do
       chain_id = :p6_1_idle_reason
@@ -1625,9 +1606,9 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 7 (D-01 implicit default — slot inspection variant)
+    # implicit idle default — slot inspection variant
     # ------------------------------------------------------------------
-    test "D-01 — chain without explicit idle_timeout but with reset_on_prompt: false has slot 5 armed (implicit default observable via slot inspection)" do
+    test "chain without explicit idle_timeout but with reset_on_prompt: false has slot 5 armed (implicit default observable via slot inspection)" do
       owner = self()
       conn = self()
       chain_id = :p6_1_implicit_default
@@ -1636,8 +1617,8 @@ defmodule Eclipse.ChainDispatcherTest do
       # normalizer, so the implicit-10s default is NOT applied here.
       # Instead we supply a short ms value explicitly to verify the runtime
       # PATH (slot 5 IS armed when idle_timeout is set) without waiting
-      # 10s. The macro-layer normalization is locked separately by
-      # Plan 02's compile-time test gate.
+      # 10s. The macro-layer normalization is locked separately by the
+      # compile-time test gate.
       register_chain(
         id: chain_id,
         reset_on_prompt: false,
@@ -1651,8 +1632,8 @@ defmodule Eclipse.ChainDispatcherTest do
       _ = TriggerDispatcher.process(line_seg("You begin."), nil)
 
       key = {conn, owner, chain_id}
-      # Gap Closure 2026-05-11 — 6-tuple cursor row; bind trailing
-      # `_notify_pid` for the new slot 6 (cached chain.notify).
+      # 6-tuple cursor row; bind trailing `_notify_pid` for slot 6 (cached
+      # chain.notify).
       assert {^key, _step, _ctx, _deadline_slot, idle_slot, _notify_pid} = cursor_row(key)
       assert {corr_ref, sa_ref} = idle_slot
       assert is_reference(corr_ref)
@@ -1663,7 +1644,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 8 (Req. 11) — synthetic stale-after-re-arm
+    # Req. 11 — synthetic stale-after-re-arm
     # ------------------------------------------------------------------
     test "Req. 11 — stale timer message with re-armed slot's OLD corr_ref drops silently" do
       owner = self()
@@ -1684,7 +1665,7 @@ defmodule Eclipse.ChainDispatcherTest do
       _ = TriggerDispatcher.process(line_seg("You begin."), nil)
 
       key = {conn, owner, chain_id}
-      # Gap Closure 2026-05-11 — 6-tuple cursor row (trailing `_notify_pid`).
+      # 6-tuple cursor row (trailing `_notify_pid`).
       assert {^key, _step, _ctx, _deadline_slot, {old_corr_ref, _old_sa_ref}, _notify_pid} =
                cursor_row(key)
 
@@ -1717,7 +1698,7 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 9 (Req. 11) — stale-after-natural-delete
+    # Req. 11 — stale-after-natural-delete
     # ------------------------------------------------------------------
     test "Req. 11 — stale timer message after cursor naturally deleted drops silently" do
       owner = self()
@@ -1737,7 +1718,7 @@ defmodule Eclipse.ChainDispatcherTest do
       _ = TriggerDispatcher.process(line_seg("You begin."), nil)
 
       key = {conn, owner, chain_id}
-      # Gap Closure 2026-05-11 — 6-tuple cursor row (trailing `_notify_pid`).
+      # 6-tuple cursor row (trailing `_notify_pid`).
       assert {^key, _step, _ctx, _deadline_slot, {captured_corr_ref, _sa_ref}, _notify_pid} =
                cursor_row(key)
 
@@ -1757,17 +1738,17 @@ defmodule Eclipse.ChainDispatcherTest do
     end
 
     # ------------------------------------------------------------------
-    # Test 10 — no arm when timers omitted
+    # no arm when timers omitted
     # ------------------------------------------------------------------
     test "no arm — chain with neither timeout: nor idle_timeout: has slots 4 + 5 both nil; no :chain_cancelled" do
       owner = self()
       conn = self()
       chain_id = :p6_1_no_arm
 
-      # reset_on_prompt: true keeps the D-01 macro gate happy (idle default
-      # is `nil` when reset_on_prompt: true), but register_chain/1 bypasses
-      # the macro normalizer entirely, so explicit nil timer values flow
-      # through unchanged here.
+      # reset_on_prompt: true keeps the macro gate happy (idle default is
+      # `nil` when reset_on_prompt: true), but register_chain/1 bypasses the
+      # macro normalizer entirely, so explicit nil timer values flow through
+      # unchanged here.
       register_chain(
         id: chain_id,
         reset_on_prompt: true,
@@ -1780,27 +1761,24 @@ defmodule Eclipse.ChainDispatcherTest do
       _ = TriggerDispatcher.process(line_seg("You begin."), nil)
 
       key = {conn, owner, chain_id}
-      # Gap Closure 2026-05-11 — 6-tuple cursor row; slot 6 = chain.notify
-      # cached at insert (here = self() since register_chain sets notify
-      # to the test process).
+      # 6-tuple cursor row; slot 6 = chain.notify cached at insert (here =
+      # self() since register_chain sets notify to the test process).
       assert {^key, _step, _ctx, nil, nil, _notify_pid} = cursor_row(key)
 
       refute_receive {:chain_cancelled, ^chain_id, _}, 200
     end
 
     # ------------------------------------------------------------------
-    # Test 11 (review amendment 3 / OpenCode MEDIUM — single-notification
-    # contract under concurrent interleaving with conn-process cancel_on
-    # path; specifically targets the :deleted vs :already_deleted
-    # discriminator gate in the :cursor_timeout handler)
+    # single-notification contract under concurrent interleaving with the
+    # conn-process cancel_on path; specifically targets the :deleted vs
+    # :already_deleted discriminator gate in the :cursor_timeout handler
     # ------------------------------------------------------------------
-    test "review amendment 3 — :already_deleted discriminator gate suppresses duplicate :chain_cancelled" do
-      # Insert a synthetic 6-tuple cursor row directly into the cursor
-      # table (Gap Closure 2026-05-11 — slot 6 = notify_pid). We use a key
-      # that does NOT correspond to any registered
-      # skeleton so the test exercises ONLY the discriminator gate without
-      # interference from the conn-process cancel_on or natural completion
-      # paths.
+    test ":already_deleted discriminator gate suppresses duplicate :chain_cancelled" do
+      # Insert a synthetic 6-tuple cursor row directly into the cursor table
+      # (slot 6 = notify_pid). We use a key that does NOT correspond to any
+      # registered skeleton so the test exercises ONLY the discriminator gate
+      # without interference from the conn-process cancel_on or natural
+      # completion paths.
       owner = self()
       conn = self()
       chain_id = :p6_1_review_amendment_3
@@ -1828,13 +1806,12 @@ defmodule Eclipse.ChainDispatcherTest do
       # is exercised by deleting the row BEFORE the handler runs
       # delete_cursor/2, not by cancelling the timer).
       #
-      # Gap Closure 2026-05-11 — 6-tuple cursor row; slot 6 caches
-      # notify_pid = self() so the dispatcher's :cursor_timeout handler
-      # (post-BL-02-fix) reads from slot 6 instead of lookup_skeleton.
-      # This test still exercises the discriminator-gate / [] lookup arm
-      # (the row is deleted before the timer message arrives), so the
-      # slot-6 value is incidental — but widening it to a real pid here
-      # keeps the test fixture realistic.
+      # 6-tuple cursor row; slot 6 caches notify_pid = self() so the
+      # dispatcher's :cursor_timeout handler reads from slot 6 instead of
+      # lookup_skeleton. This test still exercises the discriminator-gate /
+      # [] lookup arm (the row is deleted before the timer message arrives),
+      # so the slot-6 value is incidental — but widening it to a real pid
+      # here keeps the test fixture realistic.
       captured_corr_ref = make_ref()
       fake_sa_ref = make_ref()
 
@@ -1873,28 +1850,26 @@ defmodule Eclipse.ChainDispatcherTest do
       flush_mailbox.(flush_mailbox)
 
       # Synthetically deliver the timer message. Handler enters, does
-      # :ets.lookup/2, sees `[]`, drops silently — the review amendment 3
+      # :ets.lookup/2, sees `[]`, drops silently — the single-notification
       # contract is enforced: no notification.
       # Equivalent to: send(Eclipse.Middleware.TriggerDispatcher, {:cursor_timeout, ...})
       stale_msg = {:cursor_timeout, key, captured_corr_ref, :idle_timeout}
       send(Eclipse.Middleware.TriggerDispatcher, stale_msg)
 
-      # Single-notification contract — review amendment 3 / OpenCode
-      # MEDIUM — :already_deleted (or `[]` lookup) gate prevents
-      # duplicate :chain_cancelled emission.
+      # Single-notification contract — the :already_deleted (or `[]` lookup)
+      # gate prevents duplicate :chain_cancelled emission.
       refute_receive {:chain_cancelled, ^chain_id, :idle_timeout}, 100
     end
 
     # ------------------------------------------------------------------
-    # Test 12 (WR-04 / SPEC Req. 11) — cancel_on + idle-timer race on the
-    # SAME segment lifecycle. The cursor is deleted via the cancel_on
-    # precedence path inside the conn-process cursor walk; the in-flight
-    # idle-timer message arrives at the dispatcher AFTER the cancel
-    # notification has been emitted. The `:cursor_timeout` handler's `[]`
-    # lookup arm (trigger_dispatcher.ex line ~829) must drop the stale
-    # timer message — locking the single-notification invariant across
+    # SPEC Req. 11 — cancel_on + idle-timer race on the SAME segment
+    # lifecycle. The cursor is deleted via the cancel_on precedence path
+    # inside the conn-process cursor walk; the in-flight idle-timer message
+    # arrives at the dispatcher AFTER the cancel notification has been
+    # emitted. The `:cursor_timeout` handler's `[]` lookup arm must drop the
+    # stale timer message — locking the single-notification invariant across
     # the cancel_on → timer-fire interleaving end-to-end (the natural
-    # complement to the synthetic-injection coverage in Test 11).
+    # complement to the synthetic-injection coverage in the prior test).
     #
     # Why this race exists: `delete_cursor/2` (chain_runner.ex) calls
     # `Process.cancel_timer/1` synchronously on the slot 4/5 send-after
@@ -1905,7 +1880,7 @@ defmodule Eclipse.ChainDispatcherTest do
     # test pins that defence under the cancel_on → timer-fire path
     # specifically (no other test in the suite covers this exact
     # interleaving end-to-end).
-    test "WR-04 — cancel_on + idle-timer-fire on same segment emits exactly one :cancel_on, no :idle_timeout" do
+    test "cancel_on + idle-timer-fire on same segment emits exactly one :cancel_on, no :idle_timeout" do
       owner = self()
       conn = self()
       chain_id = :p6_1_cancel_on_timer_race
@@ -1960,20 +1935,18 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  describe "Phase 6.1 — BL-02 race regression (Gap Closure 2026-05-11)" do
+  describe "— concurrent skeleton-drop race regression" do
     # The :cursor_timeout handler must emit {:chain_cancelled, chain_id, reason}
     # to the cursor-row-cached notify_pid (slot 6) EVEN WHEN the chain
     # skeleton has been concurrently swept by an owner-:DOWN cleanup.
-    # Pre-fix the handler called ChainRunner.lookup_skeleton/2 and gated
-    # the notification on the result with `if chain` — silently dropping
-    # the SPEC Req. 9 notification when the skeleton was nil. The fix per
-    # Decision G-01 caches `chain.notify` in slot 6 at insert time so the
-    # handler emits from cached notify_pid directly without re-reading
-    # the skeleton.
+    # `chain.notify` is cached in slot 6 at insert time so the handler emits
+    # from the cached notify_pid directly without re-reading the skeleton —
+    # otherwise a nil skeleton would silently drop the SPEC Req. 9
+    # notification.
 
     alias Eclipse.Middleware.TriggerDispatcher
 
-    test "BL-02 — :cursor_timeout emits :chain_cancelled even when chain skeleton was concurrently dropped" do
+    test ":cursor_timeout emits :chain_cancelled even when chain skeleton was concurrently dropped" do
       parent = self()
       # Marker chain_id distinct from any other test's id.
       chain_id = :p6_1_bl02_race_regression
@@ -1996,11 +1969,11 @@ defmodule Eclipse.ChainDispatcherTest do
           {key, 2, ctx, {captured_corr_ref, fake_sa_ref}, nil, parent}
         )
 
-      # Deliberately DO NOT insert a chain skeleton — simulates the BL-02
+      # Deliberately DO NOT insert a chain skeleton — simulates the
       # interleaving where a concurrent owner-:DOWN sweep dropped the
-      # skeleton between cursor-insert and timer-fire. Pre-fix the
-      # dispatcher's handler would call lookup_skeleton and get nil,
-      # then drop the notification on the `if chain` guard.
+      # skeleton between cursor-insert and timer-fire. A naive handler that
+      # called lookup_skeleton and got nil would drop the notification on an
+      # `if chain` guard; the cached slot-6 notify_pid avoids that.
       :ets.delete(:eclipse_chain_skeletons, {owner, chain_id})
 
       # Drain any incidental {:chain_cancelled, _, _} in the mailbox.
@@ -2015,14 +1988,13 @@ defmodule Eclipse.ChainDispatcherTest do
       flush_mailbox.(flush_mailbox)
 
       # Synthetically deliver the timer message. Handler enters,
-      # :ets.lookup/2 returns the 6-tuple row, slot-corr matches, the
-      # POST-FIX path reads slot 6 (`notify_pid = parent`) directly and
-      # sends {:chain_cancelled, chain_id, :absolute_timeout} to it.
+      # :ets.lookup/2 returns the 6-tuple row, slot-corr matches, and the
+      # handler reads slot 6 (`notify_pid = parent`) directly and sends
+      # {:chain_cancelled, chain_id, :absolute_timeout} to it.
       stale_msg = {:cursor_timeout, key, captured_corr_ref, :absolute_timeout}
       send(Eclipse.Middleware.TriggerDispatcher, stale_msg)
 
-      # POST-FIX: notification arrives despite the skeleton being gone.
-      # PRE-FIX: this would refute (silent drop on `if chain` nil guard).
+      # Notification arrives despite the skeleton being gone.
       assert_receive {:chain_cancelled, ^chain_id, :absolute_timeout}, 100
 
       # Cursor row is now deleted by the handler's delete_cursor/2 call.
@@ -2032,23 +2004,12 @@ defmodule Eclipse.ChainDispatcherTest do
   end
 
   # ==========================================================================
-  # Phase 6.2 — RED test stubs for chain-marker enabled bit, dispatch gating,
-  # and chain_runner.apply_chain_effect/3 one-shot revert per D-15.
-  #
-  # All describes are skipped until Plans 02-05 land the production code.
-  # Skip pattern: @tag :skip above + @describetag :skip inside.
-  #
-  # Wave 0 compilation note:
-  # - chain-marker rows are plain maps → map literal syntax `%{enabled: false}`
-  #   compiles fine in Wave 0. No Map.put/3 workaround needed for marker tests.
-  # - Chain STRUCT construction with `%Eclipse.Chain{enabled: false}` DOES need
-  #   the mandatory Map.put/3 workaround (`:enabled` field not yet on the struct).
+  # chain-marker enabled bit, dispatch gating, and
+  # chain_runner.apply_chain_effect/3 one-shot revert.
   # ==========================================================================
 
-  describe "Phase 6.2 — chain-marker row carries enabled bit (Req 2)" do
+  describe "— chain-marker row carries enabled bit (Req 2)" do
     test "register_chain with enabled: false — chain-marker map contains enabled: false (Req 2 acceptance)" do
-      # Use Map.put/3 workaround: :enabled not yet a field on %Eclipse.Chain{}
-      # credo:disable-for-next-line Credo.Check.Refactor.PipeChainStart
       chain =
         Map.put(
           %Eclipse.Chain{
@@ -2121,12 +2082,12 @@ defmodule Eclipse.ChainDispatcherTest do
           _ -> nil
         end)
 
-      # Default enabled: true (Map.get with default handles field absent in Wave 0)
+      # Default enabled: true.
       assert Map.get(marker, :enabled, true) == true
     end
 
-    test "length-1 chain-marker map carries original_effect: nil default (D-18 — chain-marker one-shot stash key)" do
-      # Length-1 chain registers as a chain-marker map per Plan 04A
+    test "length-1 chain-marker map carries original_effect: nil default (chain-marker one-shot stash key)" do
+      # A length-1 chain registers as a chain-marker map.
       base = %Eclipse.Chain{
         id: :cm03,
         owner: self(),
@@ -2151,12 +2112,12 @@ defmodule Eclipse.ChainDispatcherTest do
           _ -> nil
         end)
 
-      # original_effect: nil in Wave 0 means either the field is absent (sentinel nil) or nil
+      # original_effect defaults to nil on a length-1 chain marker.
       assert Map.get(marker, :original_effect, nil) == nil
     end
   end
 
-  describe "Phase 6.2 — disabled chain gates at apply_trigger (Req 3 chain path)" do
+  describe "— disabled chain gates at apply_trigger (Req 3 chain path)" do
     test "length-N chain with enabled: false — root-step segment writes NO cursor row (SPEC row 7)" do
       # Write a disabled chain-marker map directly to the bucket
       marker = %{
@@ -2188,7 +2149,7 @@ defmodule Eclipse.ChainDispatcherTest do
                []
     end
 
-    test "length-1 chain with enabled: false — matching segment produces NO notify and NO effect (Pitfall 8)" do
+    test "length-1 chain with enabled: false — matching segment produces NO notify and NO effect" do
       marker = %{
         __chain__: true,
         chain_id: :dg02,
@@ -2218,7 +2179,7 @@ defmodule Eclipse.ChainDispatcherTest do
       refute_receive {:trigger_match, :dg02, _, _, _}, 50
     end
 
-    test "D-08 — chain disabled MID-FLIGHT: cursor still advances; chain completes (SPEC row 7 in-flight survival)" do
+    test "chain disabled MID-FLIGHT: cursor still advances; chain completes (SPEC row 7 in-flight survival)" do
       # Register a 2-step chain (enabled: true for registration)
       base_chain = %Eclipse.Chain{
         id: :dg03,
@@ -2297,12 +2258,12 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  describe "Phase 6.2 — chain_runner.apply_chain_effect/3 one-shot revert (Req 7 / D-15 — length-1 declarative chains)" do
-    # Note (D-15 + D-18): One-shot revert applies to BOTH %Eclipse.Trigger{} rows
-    # (imperative register/1) AND chain-marker maps where step_count == 1
-    # (declarative oc_match + imperative register_chain for length-1).
-    # The revert helper from D-04 is generalized to accept either struct or marker.
-    # Tests here use chain-marker MAP direct writes (plain maps — no workaround needed).
+  describe "— chain_runner.apply_chain_effect/3 one-shot revert (Req 7 — length-1 declarative chains)" do
+    # One-shot revert applies to BOTH %Eclipse.Trigger{} rows (imperative
+    # register/1) AND chain-marker maps where step_count == 1 (declarative
+    # oc_match + imperative register_chain for length-1). The revert helper
+    # accepts either struct or marker. Tests here use chain-marker MAP direct
+    # writes (plain maps).
 
     test "length-1 chain-marker with :gag_once — matching segment applies :gag AND marker reverts to effect: :none, original_effect: nil" do
       marker = %{
@@ -2446,14 +2407,13 @@ defmodule Eclipse.ChainDispatcherTest do
     end
   end
 
-  describe "Phase 6.1 — BL-03 defensive catch-all (Gap Closure 2026-05-11)" do
-    # The chain_runner module's apply_chain_effect_with_notify_flag/3
-    # has two %Eclipse.Chain{} clauses. Pre-fix, a malformed input
-    # would raise FunctionClauseError on the conn-process hot path
-    # (maybe_start_chain at chain_runner.ex:68; complete_chain at
-    # chain_runner.ex:612). Decision G-03 added a defensive catch-all
-    # returning {seg, false} + Logger.warning, parity with sibling
-    # apply_chain_effect/3 + apply_effect/3 in trigger_dispatcher.ex.
+  describe "— defensive catch-all for malformed chain input" do
+    # The chain_runner module's apply_chain_effect_with_notify_flag/3 has two
+    # %Eclipse.Chain{} clauses plus a defensive catch-all returning
+    # {seg, false} + Logger.warning (parity with sibling apply_chain_effect/3
+    # + apply_effect/3 in trigger_dispatcher.ex). Without the catch-all, a
+    # malformed input would raise FunctionClauseError on the conn-process hot
+    # path (maybe_start_chain; complete_chain).
     #
     # Production data paths are policed by Validation.validate_chain_effect
     # at register time, so this catch-all is only reachable via direct
@@ -2461,7 +2421,7 @@ defmodule Eclipse.ChainDispatcherTest do
 
     alias Eclipse.Middleware.TriggerDispatcher.ChainRunner
 
-    test "BL-03 — non-%Eclipse.Chain{} input returns {seg, false} with Logger.warning" do
+    test "non-%Eclipse.Chain{} input returns {seg, false} with Logger.warning" do
       ctx = %Eclipse.MatchContext{frames: []}
       seg = line_seg("does not matter")
       malformed_chain = %{not_a_chain: true, id: :bl03_malformed_input}

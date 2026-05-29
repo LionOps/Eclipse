@@ -20,11 +20,11 @@ defmodule Eclipse.PluginEtsTest do
 
   alias Eclipse.TestPlugin.{A, WithEts}
 
-  # Phase 05.3 D-12 — top-level setup pre-cleans any stale ETS table from a
-  # crashed previous test (defense in depth; the supervised-start path also
-  # rebuilds the table cleanly via WithEts.eclipse_init/1's create_plugin_table/0
-  # which deletes any existing :eclipse_test_plugin_with_ets table before
-  # creating a fresh one).
+  # Top-level setup pre-cleans any stale ETS table from a crashed previous
+  # test (defense in depth; the supervised-start path also rebuilds the table
+  # cleanly via WithEts.eclipse_init/1's create_plugin_table/0 which deletes
+  # any existing :eclipse_test_plugin_with_ets table before creating a fresh
+  # one).
   setup do
     table = WithEts.__eclipse_table__()
 
@@ -53,9 +53,9 @@ defmodule Eclipse.PluginEtsTest do
   end
 
   describe "ETS table creation via create_plugin_table/0" do
-    # Phase 05.3 D-12 — start WithEts via Eclipse.PluginSupervisor.start_plugin/2.
-    # The plugin's init/1 owns the table; on_exit (registered inside the helper)
-    # calls Eclipse.PluginSupervisor.stop_plugin/1, which sends :shutdown via
+    # Start WithEts via Eclipse.PluginSupervisor.start_plugin/2. The plugin's
+    # init/1 owns the table; on_exit (registered inside the helper) calls
+    # Eclipse.PluginSupervisor.stop_plugin/1, which sends :shutdown via
     # DynamicSupervisor.terminate_child — :transient restart semantics mean
     # the plugin does NOT restart on a clean shutdown.
     setup do
@@ -80,11 +80,11 @@ defmodule Eclipse.PluginEtsTest do
   end
 
   describe "Automatic ETS heir via create_plugin_table/0" do
-    # Phase 05.3 D-12 — under the test env supervision tree, Eclipse.Application
-    # has already started Eclipse.PluginManager. Supervised start of WithEts
-    # picks up that running PluginManager as the table heir automatically
-    # (per plugin.ex create_plugin_table/0 which reads Process.whereis(Eclipse.PluginManager)
-    # and sets the heir when alive).
+    # Under the test env supervision tree, Eclipse.Application has already
+    # started Eclipse.PluginManager. Supervised start of WithEts picks up that
+    # running PluginManager as the table heir automatically (plugin.ex
+    # create_plugin_table/0 reads Process.whereis(Eclipse.PluginManager) and
+    # sets the heir when alive).
     setup do
       pid = start_supervised_plugin(WithEts, [])
       table = WithEts.__eclipse_table__()
@@ -105,8 +105,7 @@ defmodule Eclipse.PluginEtsTest do
     test "create_plugin_table/0 with no PluginManager running sets no heir" do
       # Under mix test the full Eclipse.Application supervision tree is
       # running; PluginManager is alive. Testing the no-PM path requires a
-      # separate node, which is impractical for this CI gate. Skip is the
-      # documented behavior (carried forward from the pre-conversion test).
+      # separate node, which is impractical for this CI gate, so this skips.
       pm_pid = Process.whereis(Eclipse.PluginManager)
 
       if is_pid(pm_pid) do

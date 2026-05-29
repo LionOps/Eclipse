@@ -1,10 +1,9 @@
-# Phase 6 Plan 02 un-skips these describes — %Eclipse.MatchContext{} now
-# exists in lib/eclipse/match_context.ex (frames + merged + multimatch fields
+# %Eclipse.MatchContext{} lives in lib/eclipse/match_context.ex (frames +
+# merged + multimatch fields).
 #
-# Phase 6 Task 2 amendment — `merged` restructured from flat
-# `%{capture_key => value}` to step-keyed `%{step_name => %{capture_key => value}}`.
-# Frame gains `:step` field carrying the step-name atom. step_name is sourced
-# from `frame.step` rather than a separate add_frame/4 arg — keeps the API
+# `merged` is step-keyed `%{step_name => %{capture_key => value}}`. Each Frame
+# carries a `:step` field with the step-name atom. step_name is sourced from
+# `frame.step` rather than a separate add_frame/4 arg — keeping the API
 # uniform across MatchContext callers (the dispatcher writes step_name onto
 # the Frame at construction time).
 defmodule Eclipse.MatchContextTest do

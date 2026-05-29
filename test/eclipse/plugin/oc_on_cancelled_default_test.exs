@@ -1,28 +1,28 @@
 defmodule Eclipse.Plugin.OnCancelledDefaultTest do
   @moduledoc """
-  Phase 6.3 Plan 03 — module-level `oc_on_cancelled_default` decorator test suite.
+  Module-level `oc_on_cancelled_default` decorator test suite.
 
-  Covers compile-time validation (D-05, D-09, D-11), happy-path compilation
-  (D-03, D-13), runtime handle_info dispatch (UAT-3), D-15 silent-skip for
-  length-1 chains, and D-04 precedence with per-def (UAT-4).
+  Covers compile-time validation, happy-path compilation, runtime handle_info
+  dispatch, silent-skip for length-1 chains, and precedence with per-def
+  clauses.
 
-  Test patterns used:
-  - Pattern B: Code.eval_string + function_exported? for happy-path compile tests.
-  - Pattern C: assert_raise CompileError, ~r/.../ for rejection tests.
-  - Pattern D: GenServer.start_link + send + assert_receive/refute_receive.
-  - Pattern E: ExUnit.CaptureLog.capture_log + refute log =~ "unhandled".
-  - Pattern S3: after :code.purge / :code.delete cleanup per eval_string test.
+  Test techniques used:
+  - Code.eval_string + function_exported? for happy-path compile tests.
+  - assert_raise CompileError, ~r/.../ for rejection tests.
+  - GenServer.start_link + send + assert_receive/refute_receive.
+  - ExUnit.CaptureLog.capture_log + refute log =~ "unhandled".
+  - after :code.purge / :code.delete cleanup per eval_string test.
   """
   use ExUnit.Case, async: false
 
   @moduletag :on_cancelled_default
 
   # ---------------------------------------------------------------------------
-  # Compile-time validation tests (D-05, D-09, D-11)
+  # Compile-time validation tests
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled_default — compile-time validation (D-05, D-09, D-11)" do
-    test "rejects unknown reason atom with unknown-reason phrase (D-09 — same parse helper as per-def)" do
+  describe "oc_on_cancelled_default — compile-time validation" do
+    test "rejects unknown reason atom with unknown-reason phrase (same parse helper as per-def)" do
       assert_raise CompileError,
                    ~r/oc_on_cancelled clause reason must be one of/,
                    fn ->
@@ -106,7 +106,7 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
       :code.delete(Eclipse.TestPlugin.OcdTupleLhs)
     end
 
-    test "rejects 2+ oc_on_cancelled_default blocks in same module citing both lines (D-05, D-11)" do
+    test "rejects 2+ oc_on_cancelled_default blocks in same module citing both lines" do
       assert_raise CompileError,
                    ~r/multiple oc_on_cancelled_default blocks in the same module are not allowed/,
                    fn ->
@@ -170,10 +170,10 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Happy-path compilation tests (D-03, D-13)
+  # Happy-path compilation tests
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled_default — happy-path compilation (D-03, D-13)" do
+  describe "oc_on_cancelled_default — happy-path compilation" do
     test "compiles with wildcard-only clause" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcdWildcardOnly do
@@ -194,7 +194,7 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
       :code.delete(Eclipse.TestPlugin.OcdWildcardOnly)
     end
 
-    test "compiles with bound-variable wildcard (D-08 var-name preservation)" do
+    test "compiles with bound-variable wildcard (var-name preservation)" do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.OcdBoundVar do
         use Eclipse.Plugin, name: :ocd_bound_var, deps: []
@@ -235,7 +235,7 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
       :code.delete(Eclipse.TestPlugin.OcdLiteralMix)
     end
 
-    test "compiles with no length-N chains (module has only length-1 chains) — D-15 silent-skip compile gate" do
+    test "compiles with no length-N chains (module has only length-1 chains) — silent-skip compile gate" do
       # The module-level default compiles when only length-1 chains exist.
       # No macro-injected {chain_id, reason} handle_info heads are emitted;
       # SPEC Req. 10 no-op covers the length-1 chain.
@@ -259,13 +259,13 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Runtime handle_info dispatch tests (UAT-3, D-15 silent-skip)
+  # Runtime handle_info dispatch tests (silent-skip)
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled_default — runtime handle_info dispatch (UAT-3)" do
+  describe "oc_on_cancelled_default — runtime handle_info dispatch" do
     alias Eclipse.TestPlugin.OnCancelledDefaultPlugin
 
-    test "module-default clause fires for each of the three SPEC-locked reasons (UAT-3)" do
+    test "module-default clause fires for each of the three SPEC-locked reasons" do
       {:ok, pid} = GenServer.start_link(OnCancelledDefaultPlugin, target: self())
 
       try do
@@ -285,7 +285,7 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
       end
     end
 
-    test "module-default does NOT fire for length-1 chains (D-15 silent-skip)" do
+    test "module-default does NOT fire for length-1 chains (silent-skip)" do
       # OnCancelledDefaultPlugin has a length-1 chain (:on_once). The module-default
       # should NOT attach to it. The SPEC Req. 10 no-op absorbs the message.
       {:ok, pid} = GenServer.start_link(OnCancelledDefaultPlugin, target: self())
@@ -303,10 +303,10 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
         assert Process.alive?(pid)
 
         refute log =~ "unhandled",
-               "D-15: length-1 chain_cancelled should be silently absorbed; got: #{inspect(log)}"
+               "length-1 chain_cancelled should be silently absorbed; got: #{inspect(log)}"
 
         refute log =~ "unexpected",
-               "D-15: length-1 chain_cancelled should be silently absorbed; got: #{inspect(log)}"
+               "length-1 chain_cancelled should be silently absorbed; got: #{inspect(log)}"
       after
         GenServer.stop(pid)
       end
@@ -314,13 +314,13 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Precedence with per-def tests (UAT-4, D-04)
+  # Precedence with per-def tests
   # ---------------------------------------------------------------------------
 
-  describe "oc_on_cancelled_default — precedence with per-def (UAT-4, D-04)" do
+  describe "oc_on_cancelled_default — precedence with per-def" do
     alias Eclipse.TestPlugin.OnCancelledMixed
 
-    test "per-def covered reason runs per-def body, NOT module-default (UAT-4 precedence)" do
+    test "per-def covered reason runs per-def body, NOT module-default (precedence)" do
       {:ok, pid} = GenServer.start_link(OnCancelledMixed, target: self())
 
       try do
@@ -335,7 +335,7 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
       end
     end
 
-    test "per-def uncovered reasons fall through to module-default (UAT-4 partial coverage)" do
+    test "per-def uncovered reasons fall through to module-default (partial coverage)" do
       {:ok, pid} = GenServer.start_link(OnCancelledMixed, target: self())
 
       try do
@@ -351,7 +351,7 @@ defmodule Eclipse.Plugin.OnCancelledDefaultTest do
       end
     end
 
-    test "no duplicate handle_info heads emitted (sanity gate from Plan 02 — T-06.3-04)" do
+    test "no duplicate handle_info heads emitted (sanity gate)" do
       # Compile a module with both per-def and module-default on the same chain.
       # mix compile --warnings-as-errors passes → no "clause cannot match" warning
       # → duplicate-head assertion (assert_no_duplicate_on_cancelled_heads!/3) is working.

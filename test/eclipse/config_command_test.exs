@@ -32,9 +32,9 @@ defmodule Eclipse.ConfigCommandTest do
       server_parser: %Eclipse.TelnetParser{},
       client_parser: %Eclipse.TelnetParser{},
       line_buffer: %Eclipse.LineBuffer{},
-      # Phase 6 D-06 — client-direction LineBuffer in :client mode (Plan 06 Task 1).
+      # Client-direction LineBuffer in :client mode.
       client_line_buffer: %Eclipse.LineBuffer{source: :client},
-      # Plan 06 (D-20): empty chains — no middleware loaded for these tests.
+      # Empty chains — no middleware loaded for these tests.
       server_chain: [],
       client_chain: []
     }
@@ -43,11 +43,9 @@ defmodule Eclipse.ConfigCommandTest do
   end
 
   describe "client→server passthrough (no middleware)" do
-    # Phase 05.2 Plan 06 + Plan 07: the historical text-prefix proxy command
-    # path was removed per Req. 2 + SEED-001. Client bytes flow through the
-    # client middleware chain (empty here) and are forwarded verbatim to the
-    # server socket. The future client→proxy command surface is an outbound
-    # GMCP Eclipse.* package (Phase 6 STR-07).
+    # Client bytes flow through the client middleware chain (empty here) and
+    # are forwarded verbatim to the server socket (Req. 2). The client→proxy
+    # command surface is an outbound GMCP Eclipse.* package (STR-07).
     test "regular game command IS forwarded to server socket", %{
       state: state,
       server_peer: server_peer

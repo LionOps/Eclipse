@@ -10,16 +10,15 @@ defmodule Eclipse.PluginTest do
   @moduletag :plg11
 
   # ---------------------------------------------------------------------------
-  # Phase 05.2 Plan 04 reactive contract tests.
-  # The Phase 5/5.1 per-line / per-command / per-GMCP callback surface and the
-  # connection-lifecycle callbacks were removed in Plan 04 per Req. 1, Req. 9,
-  # D-05. Reactive plugins now declare chain decorators (`oc_match` / `oc_then`
-  # / `oc_then_maybe` — Phase 6) above named arity-4 chain handlers, with the
-  # positional-flag DSL on `oc_match` (`:server | :client`, `:gag |
-  # :replace | :conditional`). The "removed callbacks" assertion below
-  # builds the forbidden callback names at runtime so the literal identifier
-  # strings never appear in this test source — that keeps the Plan 07
-  # teardown grep gate clean.
+  # Reactive contract tests (Req. 1, Req. 9).
+  # There is no per-line / per-command / per-GMCP callback surface and no
+  # connection-lifecycle callbacks. Reactive plugins declare chain decorators
+  # (`oc_match` / `oc_then` / `oc_then_maybe`) above named arity-4 chain
+  # handlers, with the positional-flag DSL on `oc_match`
+  # (`:server | :client`, `:gag | :replace | :conditional`). The
+  # "removed callbacks" assertion below builds the forbidden callback names at
+  # runtime so the literal identifier strings never appear in this test source —
+  # that keeps the teardown grep gate clean.
   # ---------------------------------------------------------------------------
 
   describe "behaviour contract" do
@@ -29,12 +28,12 @@ defmodule Eclipse.PluginTest do
       assert {:start_link, 1} in callbacks
     end
 
-    test "Eclipse.Plugin no longer declares Phase 5/5.1/lifecycle callbacks" do
+    test "Eclipse.Plugin does not declare per-line/per-command/lifecycle callbacks" do
       callbacks = Eclipse.Plugin.behaviour_info(:callbacks)
 
       # Build the forbidden callback names at runtime via String.to_atom/1 so the
       # literal identifier strings never appear as source text in this file. The
-      # canonical list of removed names is taken from the Plan 07 teardown grep
+      # canonical list of removed names is taken from the teardown grep
       # patterns (Req. 1) so any reintroduction is caught both by this test and
       # by the teardown grep gate.
       removed_callbacks = [
@@ -49,7 +48,7 @@ defmodule Eclipse.PluginTest do
 
       for {name, arity} <- removed_callbacks do
         refute {name, arity} in callbacks,
-               "Eclipse.Plugin re-declared callback {#{inspect(name)}, #{arity}} — Phase 05.2 trim broken"
+               "Eclipse.Plugin must not declare removed callback {#{inspect(name)}, #{arity}}"
       end
     end
   end
@@ -109,13 +108,12 @@ defmodule Eclipse.PluginTest do
   end
 
   # ---------------------------------------------------------------------------
-  # :reactive_contract — Phase 05.2 Plan 04 deliverable.
-  # Verifies: @trigger accumulator + @before_compile validator + @on_definition
-  # claim cursor + handle_info/handle_call dispatch routing per D-08, D-09,
-  # D-10, D-11, D-12, D-13, D-14, D-15.
+  # :reactive_contract.
+  # Verifies: :eclipse_match accumulator + @before_compile validator +
+  # @on_definition claim cursor + handle_info/handle_call dispatch routing.
   # ---------------------------------------------------------------------------
 
-  describe ":reactive_contract — Phase 06 oc_match decorator suite" do
+  describe ":reactive_contract — oc_match decorator suite" do
     @describetag :reactive_contract
 
     alias Eclipse.TestPlugin.{
@@ -126,7 +124,7 @@ defmodule Eclipse.PluginTest do
       ReactiveZeroTriggers
     }
 
-    test "compiles a plugin with one oc_match declaration (Phase 6)" do
+    test "compiles a plugin with one oc_match declaration" do
       Code.ensure_loaded!(ReactiveVitals)
       assert function_exported?(ReactiveVitals, :__eclipse_register_chains__, 0)
       assert function_exported?(ReactiveVitals, :on_health, 4)
@@ -210,7 +208,7 @@ defmodule Eclipse.PluginTest do
 
     test "compile fails when oc_match pattern type doesn't match source" do
       # :line requires a Regex (or a raw string for (?&name)-bearing patterns,
-      # see Plan 06 @pattern). An atom is neither — it must be rejected.
+      # see @pattern). An atom is neither — it must be rejected.
       assert_raise CompileError, ~r/Regex/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.BadPattern do
@@ -226,10 +224,9 @@ defmodule Eclipse.PluginTest do
     end
 
     test "compile fails when two chains share an id within a module" do
-      # The keyword-form `match source:, pattern:, id:` was retired in the
-      # Phase 6 amendment; ids now live in the tuple-shorthand opts position
-      # (`oc_match {:line, ~r/.../, id: :foo}`). The duplicate-id detection
-      # itself is unchanged in validate_chain!/2.
+      # ids live in the tuple-shorthand opts position
+      # (`oc_match {:line, ~r/.../, id: :foo}`). Duplicate-id detection lives in
+      # validate_chain!/2.
       assert_raise CompileError, ~r/duplicate chain id/i, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.DupeIds do
@@ -246,11 +243,8 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.DupeIds)
     end
 
-    # The keyword-form `match source:, pattern:, effect:, direction:` surface
-    # was retired in the Phase 6 amendment. The two former tests "compile fails on keyword-form
-    # match with invalid :source" and "compile fails on keyword-form match with
-    # mismatched pattern type" were specifically pinning that surface and have
-    # been deleted; equivalent tuple-form coverage lives in
+    # There is no keyword-form `match source:, pattern:, effect:, direction:`
+    # surface. Tuple-form source/pattern-mismatch coverage lives in
     # test/eclipse/pattern_macro_test.exs (BadGmcpRegex + BadSource +
     # BadPattern, plus the existing tuple-form tests above).
 
@@ -288,10 +282,10 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadGmcpRegex)
     end
 
-    test "IN-01 — orphan cancel_on (no oc_match chain on the same def) raises CompileError" do
+    test "orphan cancel_on (no oc_match chain on the same def) raises CompileError" do
       # cancel_on is chain-level metadata; it must attach to at least one
-      # oc_match chain on the same def. Without this guard the entries
-      # were silently dropped at compile time.
+      # oc_match chain on the same def. Without this guard the entries would be
+      # silently dropped at compile time.
       assert_raise CompileError, ~r/cancel_on.*no `oc_match` chain root/s, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.OrphanCancelOn do
@@ -304,57 +298,6 @@ defmodule Eclipse.PluginTest do
     after
       :code.purge(Eclipse.TestPlugin.OrphanCancelOn)
       :code.delete(Eclipse.TestPlugin.OrphanCancelOn)
-    end
-
-    test "Phase 06 Req. 9 — @trigger has been removed; declaring it raises CompileError pointing at oc_match" do
-      assert_raise CompileError, ~r/@trigger has been removed in Phase 6.*match/s, fn ->
-        Code.eval_string("""
-        defmodule Eclipse.TestPlugin.RemovedTrigger do
-          use Eclipse.Plugin, name: :removed_trigger, deps: []
-          @trigger {:line, ~r/x/}
-          def on_x(_, _, _, state), do: {:ok, state}
-        end
-        """)
-      end
-    after
-      :code.purge(Eclipse.TestPlugin.RemovedTrigger)
-      :code.delete(Eclipse.TestPlugin.RemovedTrigger)
-    end
-
-    # Plan 07 Task 3A — Req. 9 acceptance, second form. Asserts the error
-    # description explicitly mentions `oc_match` (the bare-macro replacement)
-    # by inspecting err.description directly instead of going through the
-    # regex assert_raise above. The legacy macro symbol is constructed at
-    # runtime via Module.concat/1 so this test source contains no literal
-    # `@trigger` token (keeps the Phase 6 grep gate at exactly 1 hit —
-    # the original Req. 9 test above).
-    test "Phase 06 Req. 9 — @trigger CompileError description names `oc_match` as the migration target" do
-      legacy_attr_name =
-        ["@", "trigger"]
-        |> Enum.join()
-        |> String.to_atom()
-
-      err =
-        try do
-          Code.eval_string("""
-          defmodule Eclipse.TestPlugin.RemovedTrigger2 do
-            use Eclipse.Plugin, name: :removed_trigger_2, deps: []
-            #{legacy_attr_name} {:line, ~r/x/}
-            def on_x(_, _, _, state), do: {:ok, state}
-          end
-          """)
-
-          nil
-        rescue
-          e in CompileError -> e
-        end
-
-      assert err, "expected CompileError to be raised"
-      assert err.description =~ "oc_match"
-      assert err.description =~ "has been removed in Phase 6"
-    after
-      :code.purge(Eclipse.TestPlugin.RemovedTrigger2)
-      :code.delete(Eclipse.TestPlugin.RemovedTrigger2)
     end
 
     test "plugin with zero chains receives zero {:trigger_match, ...} messages" do
@@ -380,9 +323,9 @@ defmodule Eclipse.PluginTest do
         {:ok, pid} = GenServer.start_link(ReactiveVitals, target: :reactive_vitals_target)
         seg = Segment.line("You have 100/200 health", "You have 100/200 health")
 
-        # Build a single-frame MatchContext (the captures shape Phase 6 chain
-        # handlers receive). The fixture's caps_as_list/1 helper sorts named-key
-        # captures into positional list shape for legacy [hp, max] destructuring.
+        # Build a single-frame MatchContext (the captures shape chain handlers
+        # receive). The fixture's caps_as_list/1 helper sorts named-key captures
+        # into positional list shape for [hp, max] destructuring.
         ctx = %Eclipse.MatchContext{
           frames: [
             %Eclipse.MatchContext.Frame{
@@ -452,34 +395,32 @@ defmodule Eclipse.PluginTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Phase 6 STR-06 — client-direction expansion end-to-end (Plan 07 Task 3C)
+  # STR-06 — client-direction expansion end-to-end
   # ---------------------------------------------------------------------------
   #
-  # The single test in this describe block is the FIRST end-to-end validation of
-  # STR-06 across all four wave plans. Unit-level coverage exists in
-  # client_line_buffer_test (Plan 03), pattern_macro_test (Plan 05 —
-  # positional-flag DSL registration), and connection_handler_test (Plan 06 —
-  # client TCP path); this test wires them together via the AliasReplacer
-  # fixture in test_plugins.ex.
+  # End-to-end validation of STR-06. Unit-level coverage exists in
+  # client_line_buffer_test, pattern_macro_test (positional-flag DSL
+  # registration), and connection_handler_test (client TCP path); this test
+  # wires them together via the AliasReplacer fixture in test_plugins.ex.
   #
-  # Pipeline exercised (any regression in these plans makes this test red):
-  #   client TCP "kk\n" → Eclipse.TelnetParser.feed/2 (Plan 03/06)
-  #   → :text event → Eclipse.LineBuffer.feed (client mode, Plan 03)
+  # Pipeline exercised:
+  #   client TCP "kk\n" → Eclipse.TelnetParser.feed/2
+  #   → :text event → Eclipse.LineBuffer.feed (client mode)
   #     → %Segment{type: :line, source: :client, terminator: "\n", raw_text: "kk"}
-  #   → state.client_chain (Plan 04A bidirectional dispatcher)
-  #     → oc_match {:line, ~r/^kk$/}, :client, :replace, "kick orc" (Plan 05)
+  #   → state.client_chain (bidirectional dispatcher)
+  #     → oc_match {:line, ~r/^kk$/}, :client, :replace, "kick orc"
   #     → segment.raw_text rewritten to "kick orc"
-  #   → run_client_chain_and_emit/2 (Plan 06)
+  #   → run_client_chain_and_emit/2
   #     → Segment.encode/1 honors :terminator → "kick orc\n"
-  #   → :gen_tcp.send(state.server_socket, "kick orc\n") (Plan 06)
+  #   → :gen_tcp.send(state.server_socket, "kick orc\n")
   #
-  # M-2 (REVIEWS) — synchronous chain registration:
-  # The setup invokes Eclipse.TestPlugins.AliasReplacer.__eclipse_register_chains__/0
-  # DIRECTLY from the test process rather than starting the plugin under
-  # PluginSupervisor and Process.sleep'ing for async registration. The owner
-  # pid captured by register_chain/1 is therefore the test process — when the
-  # test finishes, the dispatcher's :DOWN handler cleans up automatically.
-  describe "Phase 6 STR-06 — client-direction expansion end-to-end" do
+  # Synchronous chain registration: the setup invokes
+  # Eclipse.TestPlugins.AliasReplacer.__eclipse_register_chains__/0 DIRECTLY from
+  # the test process rather than starting the plugin under PluginSupervisor and
+  # Process.sleep'ing for async registration. The owner pid captured by
+  # register_chain/1 is therefore the test process — when the test finishes, the
+  # dispatcher's :DOWN handler cleans up automatically.
+  describe "STR-06 — client-direction expansion end-to-end" do
     import Mox
     alias Eclipse.Middleware.TriggerDispatcher
     alias Eclipse.TestPlugins.AliasReplacer
@@ -522,15 +463,14 @@ defmodule Eclipse.PluginTest do
         end
       end
 
-      # M-2 — synchronous registration. register_chain/1 is GenServer.call;
-      # by the time this returns, the chain is in `:eclipse_chain_skeletons`
-      # ETS + a marker is in :eclipse_triggers_client_line. No Process.sleep
-      # needed.
+      # Synchronous registration. register_chain/1 is GenServer.call; by the
+      # time this returns, the chain is in `:eclipse_chain_skeletons` ETS + a
+      # marker is in :eclipse_triggers_client_line. No Process.sleep needed.
       :ok = AliasReplacer.__eclipse_register_chains__()
 
       # Confirm the chain landed (assertion-only, gives a clearer failure
       # message than the test below if registration silently dropped).
-      # HI-02 — skeletons live in ETS, not GS state.
+      # Skeletons live in ETS, not GS state.
       skeletons = :ets.tab2list(:eclipse_chain_skeletons)
 
       assert Enum.any?(skeletons, fn {{_owner, id}, _chain} -> id == :on_kk end),
@@ -618,7 +558,7 @@ defmodule Eclipse.PluginTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Phase 6.1 Req. 10 — :chain_cancelled default handle_info clause
+  # Req. 10 — :chain_cancelled default handle_info clause
   # ---------------------------------------------------------------------------
   # Two assertions:
   #   1. Silent absorption — a `use Eclipse.Plugin` module that defines NO
@@ -627,11 +567,11 @@ defmodule Eclipse.PluginTest do
   #      "unhandled" log substring).
   #   2. Author-clause-first — a `use Eclipse.Plugin` module that DOES define a
   #      `handle_info({:chain_cancelled, :my_chain, :idle_timeout}, state)`
-  #      clause matches AHEAD of the macro-injected no-op (D-02 — author
-  #      clauses in the module body precede the `__before_compile__`-injected
-  #      defaults in compiled clause order). Non-matching `:chain_cancelled`
-  #      reasons fall through to the macro default and are silently absorbed.
-  describe "Phase 6.1 Req. 10 — :chain_cancelled default handle_info clause" do
+  #      clause matches AHEAD of the macro-injected no-op (author clauses in the
+  #      module body precede the `__before_compile__`-injected defaults in
+  #      compiled clause order). Non-matching `:chain_cancelled` reasons fall
+  #      through to the macro default and are silently absorbed.
+  describe "Req. 10 — :chain_cancelled default handle_info clause" do
     alias Eclipse.TestPlugin.ChainCancelObserver
     alias Eclipse.TestPlugin.SilentChainCancel
 
@@ -677,16 +617,10 @@ defmodule Eclipse.PluginTest do
   end
 
   # ==========================================================================
-  # Phase 6.2 — RED test stubs for runtime behaviors of compile-time accepted forms.
-  # Skipped until Plans 02-05 land the production code.
-  # Skip pattern: @tag :skip above + @describetag :skip inside.
-  #
-  # Wave 0 compilation note: Code.compile_string/Code.eval_string strings are
-  # evaluated lazily (only when the test runs). Since the describes are skipped,
-  # the strings are never evaluated in Wave 0. NO Map.put/3 workaround needed.
+  # Runtime behaviors of compile-time accepted forms.
   # ==========================================================================
 
-  describe "Phase 6.2 — runtime behaviors of compile-time accepted forms (smoke)" do
+  describe "runtime behaviors of compile-time accepted forms (smoke)" do
     alias Eclipse.Middleware.TriggerDispatcher
 
     # Inline table wait (mirrors triggers_test.exs + trigger_dispatcher_test.exs pattern)

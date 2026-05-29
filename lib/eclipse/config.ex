@@ -11,7 +11,7 @@ defmodule Eclipse.Config do
       <profiles_dir>/<name>/config/<plugin>.toml        # user-authored per-plugin config overrides
       <profiles_dir>/<name>/config/<plugin>.state.toml  # plugin-persisted runtime state (sibling to config)
 
-  ## Safe key atomization (D-07)
+  ## Safe key atomization
 
   TOML files contain string keys. This module uses `String.to_existing_atom/1` guarded
   by an allow-list derived from the plugin's own schema — never `String.to_atom/1` on
@@ -72,7 +72,7 @@ defmodule Eclipse.Config do
   Reads all `*.toml` files in `<profiles_dir>/<profile_name>/config/`.
   Returns a map of plugin stem to config map: `%{"triage" => %{...}}`.
 
-  Returns `%{}` if the config directory is missing — empty config dir is valid (D-02).
+  Returns `%{}` if the config directory is missing — an empty config dir is valid.
   Skips malformed TOML files with a warning log.
 
   These files are read-only from the framework's perspective. Use `persist/3` to write
@@ -115,7 +115,7 @@ defmodule Eclipse.Config do
   Build a validated keyword list of options for a plugin.
 
   Merges schema defaults with TOML string-keyed overrides, atomizes keys against the
-  schema allow-list (D-07 safe atomization), and validates via NimbleOptions.
+  schema allow-list (safe atomization), and validates via NimbleOptions.
 
   Returns `[]` if the plugin has no `@eclipse_config` schema defined.
   Raises `NimbleOptions.ValidationError` if validated values are invalid.

@@ -1,16 +1,14 @@
 defmodule Eclipse.Plugin.D17CompetitionCheckTest do
   @moduledoc """
-  Phase 6.3 HUMAN-UAT #2 / REVIEW WR-01 verification — proves D-17 author-clause-first
-  precedence under TRUE competition (same `{chain_id, reason}` on both the
-  hand-written `handle_info` clause AND the macro-injected one).
+  Proves author-clause-first precedence under TRUE competition (same
+  `{chain_id, reason}` on both the hand-written `handle_info` clause AND the
+  macro-injected one).
 
-  The pre-existing `OcD17BackwardCompat` test uses different chain_ids
-  (`:my_chain` literal vs derived `:on_my_chain`), so the clauses never compete
-  — it only proves the no-collision path. This test forces collision by passing
-  `id: :my_chain` to `oc_match`, making both clauses pattern-match the same
-  `{:chain_cancelled, :my_chain, :cancel_on}` message.
-
-  Delete this file after the WR-01 verdict is recorded in 06.3-HUMAN-UAT.md.
+  A no-collision test that uses different chain_ids (`:my_chain` literal vs
+  derived `:on_my_chain`) only proves the clauses never compete. This test
+  forces collision by passing `id: :my_chain` to `oc_match`, making both
+  clauses pattern-match the same `{:chain_cancelled, :my_chain, :cancel_on}`
+  message — and asserts the hand-written clause wins.
   """
   use ExUnit.Case, async: false
 

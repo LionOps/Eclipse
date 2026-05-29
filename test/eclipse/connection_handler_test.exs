@@ -10,11 +10,11 @@ defmodule Eclipse.ConnectionHandlerTest do
   use ExUnit.Case, async: false
   import Mox
 
-  # Phase 05.3 D-23 (IN-03) — Mox.verify_on_exit! enforces that every Mox.expect/3,4
-  # expectation is satisfied at test exit. Without it, a regression that silently
-  # drops a mock invocation (e.g., expect(:send, fn ... end) where send is never
-  # called) would pass spuriously. This file uses Mox.expect extensively for
-  # transport mocking; the verification net catches absence-of-call regressions.
+  # Mox.verify_on_exit! enforces that every Mox.expect/3,4 expectation is
+  # satisfied at test exit. Without it, a regression that silently drops a mock
+  # invocation (e.g., expect(:send, fn ... end) where send is never called)
+  # would pass spuriously. This file uses Mox.expect extensively for transport
+  # mocking; the verification net catches absence-of-call regressions.
   setup :verify_on_exit!
 
   alias Eclipse.Middleware.TriggerDispatcher
@@ -70,7 +70,7 @@ defmodule Eclipse.ConnectionHandlerTest do
   test "handler connects to MUD server after client connects", %{
     server_listen_socket: server_listen_socket
   } do
-    # NET-02, D-02: server connection is deferred until client connects
+    # NET-02: server connection is deferred until client connects
     proxy_port = get_proxy_port()
 
     {:ok, client_socket} =
@@ -198,15 +198,14 @@ defmodule Eclipse.ConnectionHandlerTest do
       server_parser: %Eclipse.TelnetParser{},
       client_parser: %Eclipse.TelnetParser{},
       line_buffer: %Eclipse.LineBuffer{},
-      # Plan 06 (D-20): empty chains — no middleware → segment passes through.
+      # Empty chains — no middleware → segment passes through.
       server_chain: [],
       client_chain: []
     }
 
     # Use a \r\n-terminated line so LineBuffer emits a :line segment that the
     # chain runner re-encodes — exercising the server→client send path that
-    # FailTransport will reject. Pre-fix the test passed with bare "data" via
-    # the now-removed partial-line raw-passthrough branch.
+    # FailTransport will reject.
     assert {:stop, :closed, _state} =
              Eclipse.ConnectionHandler.handle_info({:tcp, server_socket, "data\r\n"}, state)
 
@@ -218,10 +217,10 @@ defmodule Eclipse.ConnectionHandlerTest do
     # Unit test: call handle_info/2 directly with a closed server socket so :gen_tcp.send fails.
     # Covers the {:error, reason} branch in the client→server forwarding path.
     #
-    # Phase 6 Plan 06 Task 1 (D-06): client TCP path now line-buffers via
-    # state.client_line_buffer. Send a complete `data\n` line so the LineBuffer
-    # emits a segment whose encoded bytes reach the (closed) server_socket and
-    # trigger the {:error, :closed} branch.
+    # The client TCP path line-buffers via state.client_line_buffer. Send a
+    # complete `data\n` line so the LineBuffer emits a segment whose encoded
+    # bytes reach the (closed) server_socket and trigger the {:error, :closed}
+    # branch.
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
     {:ok, port} = :inet.port(listener)
     {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
@@ -233,12 +232,12 @@ defmodule Eclipse.ConnectionHandlerTest do
       client_socket: client_socket,
       server_socket: server_socket,
       transport: Eclipse.ConnectionHandlerTest.FailTransport,
-      # Phase 6 Plan 06 Task 2: client TCP path now feeds bytes through
-      # state.client_parser (TelnetParser FSM) BEFORE the LineBuffer.
+      # The client TCP path feeds bytes through state.client_parser
+      # (TelnetParser FSM) BEFORE the LineBuffer.
       client_parser: %Eclipse.TelnetParser{},
-      # Phase 6 D-06: client_line_buffer in :client mode.
+      # client_line_buffer in :client mode.
       client_line_buffer: %Eclipse.LineBuffer{source: :client},
-      # Plan 06 (D-20): empty chain — segment passes through unchanged.
+      # Empty chain — segment passes through unchanged.
       client_chain: []
     }
 
@@ -256,10 +255,10 @@ defmodule Eclipse.ConnectionHandlerTest do
       {:ok, client_socket} = :gen_tcp.accept(listener, 1_000)
       :gen_tcp.close(listener)
 
-      # Phase 05.3 D-21 (IN-01) — setopts/2 now routes through state.transport on
-      # both server and client directions. Provide a default stub so tests that
-      # don't need explicit setopts assertions don't raise UnexpectedCallError.
-      # Tests needing strict call-count assertions can override with Mox.expect/3.
+      # setopts/2 routes through state.transport on both server and client
+      # directions. Provide a default stub so tests that don't need explicit
+      # setopts assertions don't raise UnexpectedCallError. Tests needing strict
+      # call-count assertions can override with Mox.expect/3.
       stub(Eclipse.MockTransport, :setopts, fn _socket, _opts -> :ok end)
 
       state = %{
@@ -269,10 +268,10 @@ defmodule Eclipse.ConnectionHandlerTest do
         server_parser: %Eclipse.TelnetParser{},
         client_parser: %Eclipse.TelnetParser{},
         line_buffer: %Eclipse.LineBuffer{},
-        # Phase 5.2 Plan 06 (D-20): ConnectionHandler caches middleware chains
-        # at init/1. These tests exercise handle_info/2 directly with a synthetic
-        # state — populate the chain fields with [] (empty chain → segments
-        # pass through unchanged, mirroring the no-plugins-loaded production case).
+        # ConnectionHandler caches middleware chains at init/1. These tests
+        # exercise handle_info/2 directly with a synthetic state — populate the
+        # chain fields with [] (empty chain → segments pass through unchanged,
+        # mirroring the no-plugins-loaded production case).
         server_chain: [],
         client_chain: []
       }
@@ -378,9 +377,9 @@ defmodule Eclipse.ConnectionHandlerTest do
     end
 
     test "malformed GMCP JSON is rescued and does not crash handler", %{state: state} do
-      # Phase 5.2 Plan 06: GMCP segments flow through the middleware chain. The
-      # parser fail-softs malformed JSON to `body: nil` (T-05.2-02-02); the
-      # chain (empty here) leaves the segment alone; ConnectionHandler then
+      # GMCP segments flow through the middleware chain. The parser fail-softs
+      # malformed JSON to `body: nil`; the chain (empty here) leaves the segment
+      # alone; ConnectionHandler then
       # encodes the header-only segment back to the wire as
       # <IAC SB GMCP> "Char.Vitals" <IAC SE>. The contract is "no crash" — a
       # plugin can install a middleware to drop or re-shape the segment.
@@ -564,18 +563,17 @@ defmodule Eclipse.ConnectionHandlerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Phase 6 Plan 06 — client-direction LineBuffer wiring
+  # client-direction LineBuffer wiring
   # ---------------------------------------------------------------------------
   #
-  # Plan 06 Task 1 lands the client-direction LineBuffer-driven path. Bytes
-  # arriving on state.client_socket are now line-buffered (LineBuffer client
-  # mode emits %Segment{type: :line, source: :client, terminator: ...}) before
-  # flowing through state.client_chain. Partial-line bytes are HELD in
+  # The client-direction path is LineBuffer-driven. Bytes arriving on
+  # state.client_socket are line-buffered (LineBuffer client mode emits
+  # %Segment{type: :line, source: :client, terminator: ...}) before flowing
+  # through state.client_chain. Partial-line bytes are HELD in
   # state.client_line_buffer.buf and not forwarded until a `\n` or `\r\n`
-  # arrives — different from the 5.2 raw-passthrough behavior. Aliases need
-  # complete commands (Phase 6 STR-06) so this is the deliberate semantic
-  # change (D-06).
-  describe "Phase 6 — client-direction LineBuffer wiring" do
+  # arrives. Aliases need complete commands (STR-06), so the line-buffering is
+  # a deliberate semantic choice.
+  describe "client-direction LineBuffer wiring" do
     setup do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
       {:ok, port} = :inet.port(listener)
@@ -651,7 +649,7 @@ defmodule Eclipse.ConnectionHandlerTest do
          %{state: state} do
       # send is called ONCE per handle_info invocation with concatenated
       # encoded bytes (the reduce in run_client_chain_and_emit/2 builds a
-      # single binary). Both terminators are preserved verbatim per D-07.
+      # single binary). Both terminators are preserved verbatim.
       task = recv_async(state.client_socket)
 
       {:noreply, new_state} =
@@ -823,19 +821,19 @@ defmodule Eclipse.ConnectionHandlerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Phase 6 Plan 06 — inject/2 raw write (D-10 / D-11)
+  # inject/2 raw write
   # ---------------------------------------------------------------------------
   #
   # Eclipse.ConnectionHandler.inject(conn_pid, %Segment{...}) is the SINGLE
-  # proxy-injection primitive. The two new handle_info({:inject, ...}) clauses
+  # proxy-injection primitive. The two handle_info({:inject, ...}) clauses
   # bypass BOTH state.server_chain AND state.client_chain — encode + write to
-  # the appropriate socket and nothing else (D-11). Cross-plugin coordination
-  # belongs to PubSub events (Phase 7), NOT chain re-entry.
+  # the appropriate socket and nothing else. Cross-plugin coordination belongs
+  # to PubSub events, NOT chain re-entry.
   #
   # Routing:
   #   * seg.source == :server → write to client_socket (proxy → client)
   #   * seg.source == :client → write to server_socket (proxy → MUD)
-  describe "Phase 6 — inject/2 raw write" do
+  describe "inject/2 raw write" do
     setup do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
       {:ok, port} = :inet.port(listener)
@@ -982,18 +980,17 @@ defmodule Eclipse.ConnectionHandlerTest do
       {:noreply, _} =
         Eclipse.ConnectionHandler.handle_info({:inject, cmd}, state)
 
-      # Bytes were written verbatim — chain bypassed (D-11).
+      # Bytes were written verbatim — chain bypassed.
       assert Task.await(task, 1_000) == "secret\n"
 
       # And the trigger did NOT fire (the chain never ran).
       refute_receive {:trigger_match, :ch_int_inject_bypass, _, _, _}, 50
     end
 
-    # L-4 (REVIEWS) — proves the encode_with_terminator/1 :line clause delegates
-    # to Segment.encode/1 which honors :terminator. Pre-Phase-6 the helper
-    # hardcoded "raw <> \\r\\n"; post-L-4 a server-bound :line segment with
-    # terminator: "\n" must write `hello\n` (NOT `hello\r\n`).
-    test "L-4: inject(:server, :line `hello` terminator: `\\n`) writes `hello\\n` (NOT `\\r\\n`)",
+    # Proves the encode_with_terminator/1 :line clause delegates to
+    # Segment.encode/1, which honors :terminator: a server-bound :line segment
+    # with terminator: "\n" writes `hello\n` (NOT `hello\r\n`).
+    test "inject(:server, :line `hello` terminator: `\\n`) writes `hello\\n` (NOT `\\r\\n`)",
          %{state: state} do
       seg = %Eclipse.Segment{
         type: :line,
@@ -1015,7 +1012,7 @@ defmodule Eclipse.ConnectionHandlerTest do
       {:noreply, _} = Eclipse.ConnectionHandler.handle_info({:inject, seg}, state)
     end
 
-    test "L-4 symmetric: inject(:server, :line `hello` terminator: `\\r\\n`) writes `hello\\r\\n`",
+    test "symmetric: inject(:server, :line `hello` terminator: `\\r\\n`) writes `hello\\r\\n`",
          %{state: state} do
       seg = %Eclipse.Segment{
         type: :line,
@@ -1047,25 +1044,23 @@ defmodule Eclipse.ConnectionHandlerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # Phase 6 Plan 06 Task 2 — client-direction GMCP receiving path
-  # (STR-07 BLOCKER #3 acceptance)
+  # client-direction GMCP receiving path (STR-07)
   # ---------------------------------------------------------------------------
   #
-  # Task 2 wraps Task 1's LineBuffer-only client TCP path in a TelnetParser
-  # feeder. Client bytes flow through state.client_parser FIRST (same parser
-  # the server-direction path uses), and process_client_events/2 reduces the
-  # emitted events into segments:
+  # The LineBuffer-only client TCP path is wrapped in a TelnetParser feeder.
+  # Client bytes flow through state.client_parser FIRST (same parser the
+  # server-direction path uses), and process_client_events/2 reduces the emitted
+  # events into segments:
   #
-  #   - {:text, text} → LineBuffer.feed/2 → :line segments (Task 1 behavior)
+  #   - {:text, text} → LineBuffer.feed/2 → :line segments
   #   - {:subneg, 0xC9, payload} → GmcpParser.parse/1 with source: :client
-  #     override → :gmcp segments (NEW — STR-07)
-  #   - all others → Logger.debug + drop (M-4 — visible during plugin dev)
+  #     override → :gmcp segments (STR-07)
+  #   - all others → Logger.debug + drop (visible during plugin dev)
   #
-  # All segments flow through state.client_chain. This is the BLOCKER #3 lift
-  # from Plan 07 — Plan 07's Eclipse.Plugins.Ping needs to match against
-  # `@match {:gmcp, "Eclipse.Ping", direction: :client, ...}` which requires
-  # client-direction GMCP segments to exist in the first place.
-  describe "Phase 6 — client-direction GMCP receiving path (STR-07 BLOCKER #3 acceptance)" do
+  # All segments flow through state.client_chain. Client-direction GMCP segments
+  # must exist so a plugin can match against
+  # `@match {:gmcp, "Eclipse.Ping", direction: :client, ...}`.
+  describe "client-direction GMCP receiving path (STR-07)" do
     setup do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
       {:ok, port} = :inet.port(listener)
@@ -1120,8 +1115,8 @@ defmodule Eclipse.ConnectionHandlerTest do
 
     test "Eclipse.Ping {} wire bytes produce a %Segment{type: :gmcp, source: :client, header: \"Eclipse.Ping\"} segment",
          %{state: state} do
-      # BLOCKER #3 acceptance — full client TCP → TelnetParser → GmcpParser →
-      # :client-source override → dispatcher → notify path.
+      # Full client TCP → TelnetParser → GmcpParser → :client-source override →
+      # dispatcher → notify path.
       {:ok, _} =
         Eclipse.Triggers.register(%Eclipse.Trigger{
           id: :test_observer_ping,
@@ -1272,31 +1267,16 @@ defmodule Eclipse.ConnectionHandlerTest do
                      200
     end
 
-    # The original M-4 test asserted that IAC WILL TTYPE landed in the
-    # catch-all and emitted "dropping unknown client-direction event" at debug
-    # level. That behavior was a bug: the proxy was silently dropping every
-    # negotiation response Mudlet sent (IAC DO GMCP, IAC DO ECHO, IAC WILL
-    # TTYPE, etc.), leaving the MUD in a half-open negotiation state. The fix
-    # in this commit forwards IAC WILL/WONT/DO/DONT and unknown subnegs to
-    # the server verbatim — see the four "client IAC ... is forwarded to MUD
-    # verbatim" tests in the "Phase 6 — client-direction LineBuffer wiring"
-    # describe block above. The catch-all in process_client_events/2 still
-    # exists for genuinely unknown events; covering it requires crafting a
-    # TelnetParser event the case doesn't handle, which would couple the
-    # test to parser internals.
-
-    # IN-09: dropped the prior "M-4 marker comment present in source" test.
-    # That test was a static grep against connection_handler.ex asserting the
-    # literal strings "M-4 (REVIEWS)" and the log message. The behavioral
-    # test directly above already proves the catch-all clause is exercised
-    # (it captures the actual Logger.debug emission). The grep coupled the
-    # test suite to a comment's exact wording — any reword would break the
-    # build with no actual behavior change. The comment's value is for
-    # future readers, not for the test suite to enforce.
+    # IAC WILL/WONT/DO/DONT and unknown subnegs are forwarded to the server
+    # verbatim — see the four "client IAC ... is forwarded to MUD verbatim"
+    # tests in the "client-direction LineBuffer wiring" describe block above.
+    # The catch-all in process_client_events/2 exists for genuinely unknown
+    # events; covering it requires crafting a TelnetParser event the case
+    # doesn't handle, which would couple the test to parser internals.
   end
 
-  # Phase 05.2 Plan 08: middleware-chain integration tests against the real
-  # chain runner. These exercise Eclipse.Middleware.Chain.run/2 in-path inside
+  # Middleware-chain integration tests against the real chain runner. These
+  # exercise Eclipse.Middleware.Chain.run/2 in-path inside
   # ConnectionHandler.handle_info/2 by driving handle_info directly (same
   # pattern as the parser-integration describe above) with a state whose
   # server_chain / client_chain are populated from real middleware modules.
@@ -1344,9 +1324,9 @@ defmodule Eclipse.ConnectionHandlerTest do
         Process.unregister(:test_middleware_recorder_target)
       end
 
-      # Phase 05.3 D-21 (IN-01) — setopts/2 now routes through state.transport on
-      # both server and client directions. Provide a default stub so tests that
-      # don't need explicit setopts assertions don't raise UnexpectedCallError.
+      # setopts/2 routes through state.transport on both server and client
+      # directions. Provide a default stub so tests that don't need explicit
+      # setopts assertions don't raise UnexpectedCallError.
       stub(Eclipse.MockTransport, :setopts, fn _socket, _opts -> :ok end)
 
       base_state = %{
@@ -1363,7 +1343,7 @@ defmodule Eclipse.ConnectionHandlerTest do
       %{state: base_state, server_socket: server_socket, client_socket: client_socket}
     end
 
-    test "Req. 7 + Req. 5 — reactive plugin's @trigger fires AND line forwarded unchanged", %{
+    test "Req. 7 + Req. 5 — reactive plugin's chain fires AND line forwarded unchanged", %{
       state: state
     } do
       # Register an on-the-fly trigger in :line bucket targeting self() so we
@@ -1422,7 +1402,7 @@ defmodule Eclipse.ConnectionHandlerTest do
       # UnexpectedCallError on unstubbed :send), but only via an exception,
       # not a clean assertion. expect(:send, 0, ...) makes the contract
       # explicit and survives any future Mox config change that might
-      # silently allow unstubbed calls. (PR 16 review #7.)
+      # silently allow unstubbed calls.
       Eclipse.MockTransport
       |> expect(:send, 0, fn _socket, _bytes ->
         flunk("transport.send was called for a gagged segment")
@@ -1545,7 +1525,7 @@ defmodule Eclipse.ConnectionHandlerTest do
       assert log =~ "MiddlewareCrasher"
     end
 
-    test "Req. 7d + D-22 — conditional resolver timeout: chain falls open + segment passes through",
+    test "Req. 7d — conditional resolver timeout: chain falls open + segment passes through",
          %{state: state} do
       {:ok, plugin_pid} = GenServer.start_link(NonRespondingConditional, [])
 
@@ -1553,7 +1533,7 @@ defmodule Eclipse.ConnectionHandlerTest do
         if Process.alive?(plugin_pid), do: GenServer.stop(plugin_pid)
       end)
 
-      # The fixture's @trigger registers ~r/slow trigger/ via the macro on init.
+      # The fixture's chain registers ~r/slow trigger/ via the macro on init.
       # Wait briefly for register/1 GenServer.call round-trip.
       :ok = wait_for_trigger(:on_slow)
 
@@ -1599,17 +1579,15 @@ defmodule Eclipse.ConnectionHandlerTest do
              end),
              "Req. 5: chain refresh must include the always-on TriggerDispatcher"
 
-      # Symmetric for client direction (typically empty in 5.2 since no
+      # Symmetric for client direction (typically empty since no
       # client-direction middleware are loaded).
       {:noreply, _} =
         Eclipse.ConnectionHandler.handle_info({:chain_changed, :client}, refreshed_state)
     end
 
-    # Plan 05 landed plugin.ex's arity-4 handle_info clause that unpacks the
-    # 5-tuple notify envelope; the previous :plan_05_pending skip is removed
-    # here (Plan 07 cleanup — Plan 05's SUMMARY claimed all such skips were
-    # gone but this one was missed).
-    test "Req. 8 — declarative @trigger survives plugin restart; imperative trigger does NOT",
+    # plugin.ex's arity-4 handle_info clause unpacks the 5-tuple notify
+    # envelope.
+    test "Req. 8 — declarative chain survives plugin restart; imperative trigger does NOT",
          %{state: state} do
       Process.register(self(), :ch_int_req8_target)
 
@@ -1618,8 +1596,8 @@ defmodule Eclipse.ConnectionHandlerTest do
           do: Process.unregister(:ch_int_req8_target)
       end)
 
-      # 1. Start ReactiveVitals — its declarative @trigger {:line, ~r/health/}
-      #    registers via __eclipse_register_triggers__/0 in init/1.
+      # 1. Start ReactiveVitals — its declarative chain on {:line, ~r/health/}
+      #    registers via __eclipse_register_chains__/0 in init/1.
       {:ok, plugin_pid} = GenServer.start_link(ReactiveVitals, target: :ch_int_req8_target)
 
       :ok = wait_for_trigger(:on_health)
@@ -1650,9 +1628,9 @@ defmodule Eclipse.ConnectionHandlerTest do
       # Wait for owner-death cleanup on the dispatcher.
       :ok = wait_until(fn -> not Enum.any?(Eclipse.Triggers.list(), &(&1.id == :on_health)) end)
 
-      # Restart "the plugin" — declarative @trigger re-registers automatically
+      # Restart "the plugin" — declarative chain re-registers automatically
       # on init/1 (Req. 8 acceptance — the macro emits the register call
-      # unconditionally in __eclipse_register_triggers__/0).
+      # unconditionally in __eclipse_register_chains__/0).
       {:ok, plugin_pid2} = GenServer.start_link(ReactiveVitals, target: :ch_int_req8_target)
 
       on_exit(fn ->
@@ -1680,7 +1658,7 @@ defmodule Eclipse.ConnectionHandlerTest do
 
     test "Req. 9 — plugin with zero declared triggers receives zero match notifications",
          %{state: state} do
-      # Start the ReactiveZeroTriggers fixture — it has NO @trigger declarations.
+      # Start the ReactiveZeroTriggers fixture — it has NO declarative chains.
       # Drive 5 line events through the chain; the plugin must not receive
       # any {:trigger_match, _, _, _, _} messages.
       {:ok, plugin_pid} = GenServer.start_link(ReactiveZeroTriggers, [])
@@ -1707,7 +1685,7 @@ defmodule Eclipse.ConnectionHandlerTest do
       end)
 
       # Plugin process is alive (no crash from extraneous handle_info)
-      # — and didn't get any trigger_match messages because it had zero @triggers.
+      # — and didn't get any trigger_match messages because it had zero chains.
       assert Process.alive?(plugin_pid)
 
       # Verify the plugin's mailbox: no :trigger_match messages.

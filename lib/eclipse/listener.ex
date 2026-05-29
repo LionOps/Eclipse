@@ -8,7 +8,7 @@ defmodule Eclipse.Listener do
 
   Security: listener binds to 127.0.0.1 only (local proxy — not exposed to network).
 
-  max_connections: 1 — Eclipse is a single-user proxy (D-01: one client, one connection).
+  max_connections: 1 — Eclipse is a single-user proxy (one client, one connection).
   This is intentional. If a second client connects while a session is active, Ranch will
   accept the TCP handshake but queue the connection internally until the current session
   ends. The second client will appear to stall (not get ECONNREFUSED). This limit

@@ -3,8 +3,8 @@
 # benchmark via @moduletag :benchmark, opt-in only with `mix test --include benchmark`.
 defmodule Eclipse.ChainLatencyBench do
   @moduledoc """
-  Phase 05.2 latency benchmark for **Req. 11** — enforces the in-path chain
-  p95/p99 wall-clock budget on commodity CI hardware.
+  Latency benchmark for **Req. 11** — enforces the in-path chain p95/p99
+  wall-clock budget on commodity CI hardware.
 
   Two scenarios:
   - 0 registered triggers, 10K events → p95 ≤ 1ms
@@ -14,17 +14,10 @@ defmodule Eclipse.ChainLatencyBench do
   (`ExUnit.start(exclude: [:benchmark])`); CI runs with
   `mix test --include benchmark --cover` per `.github/workflows/ci.yml`.
 
-  ## REVIEW REVISION (Plan 05 Concern #2 — latency budget contingency PRE-APPLIED)
-
   The 100-trigger setup distributes triggers across `:line` (50) + `:gmcp` (50)
   so each line segment's per-event scan walks exactly ONE bucket of 50 rows
   (in `:eclipse_triggers_line`) — not 100 in a combined table. The
-  source-bucketed ETS layout (Plan 05 REVIEW REVISION) is the architectural
-  choice that protects the p95 ≤ 5ms threshold.
-
-  Skeleton + threshold values verbatim from
-  `.planning/phases/05.2-middleware-and-trigger-registry/05.2-RESEARCH.md`
-  lines 1166-1218.
+  source-bucketed ETS layout protects the p95 ≤ 5ms threshold.
   """
   use ExUnit.Case, async: false
   @moduletag :benchmark
@@ -78,35 +71,33 @@ defmodule Eclipse.ChainLatencyBench do
   end
 
   # Hand-rolled per-segment wall-clock measurement using
-  # :erlang.monotonic_time(:nanosecond). VERIFIED in RESEARCH.md line 1220:
-  # OTP 27 supports :nanosecond unit; macOS-precision quirk fixed in OTP 22.2.
+  # :erlang.monotonic_time(:nanosecond). OTP 27 supports the :nanosecond unit;
+  # the macOS-precision quirk was fixed in OTP 22.2.
   defp drive_one(chain, seg) do
     t0 = :erlang.monotonic_time(:nanosecond)
     _ = Chain.run(chain, seg)
     :erlang.monotonic_time(:nanosecond) - t0
   end
 
-  # Plan 04A (D-04): TriggerDispatcher reads via
-  # Eclipse.Triggers.all_for_source/2 which auto-selects the direction-tagged
-  # source-bucketed ETS table. The table arg passed in the chain stage is
-  # informational — we use `:eclipse_triggers_server_line` as the canonical
-  # "primary" bucket atom to match the dispatcher's __eclipse_table__/0 override.
+  # TriggerDispatcher reads via Eclipse.Triggers.all_for_source/2 which
+  # auto-selects the direction-tagged source-bucketed ETS table. The table arg
+  # passed in the chain stage is informational — we use
+  # `:eclipse_triggers_server_line` as the canonical "primary" bucket atom to
+  # match the dispatcher's __eclipse_table__/0 override.
   defp dispatcher_chain do
     [{TriggerDispatcher, :eclipse_triggers_server_line}]
   end
 
-  # REVIEW REVISION (Plan 05): clear all three source-bucketed tables.
+  # Clear all three source-bucketed tables.
   defp clear_triggers do
     Enum.each(Eclipse.Triggers.list(), fn t ->
       Eclipse.Triggers.unregister(t.id, t.owner)
     end)
   end
 
-  # REVIEW REVISION (Plan 05 Concern #2 contingency PRE-APPLIED): split N
-  # triggers across :line and :gmcp source buckets. With n=100, each line
-  # segment scans only 50 rows in :eclipse_triggers_line, NOT 100 rows in a
-  # combined table. This is the latency-budget protection both reviewers
-  # asked for.
+  # Split N triggers across :line and :gmcp source buckets. With n=100, each
+  # line segment scans only 50 rows in :eclipse_triggers_line, NOT 100 rows in
+  # a combined table — the latency-budget protection.
   defp register_n_triggers(n) do
     clear_triggers()
 
@@ -138,7 +129,7 @@ defmodule Eclipse.ChainLatencyBench do
     end)
   end
 
-  test "Plan 04A — register_n_triggers/1 lands rows in direction-tagged source-bucketed tables (latency budget protection)" do
+  test "register_n_triggers/1 lands rows in direction-tagged source-bucketed tables (latency budget protection)" do
     register_n_triggers(100)
     assert :ets.tab2list(:eclipse_triggers_server_line) |> length() == 50
     assert :ets.tab2list(:eclipse_triggers_server_gmcp) |> length() == 50
@@ -171,7 +162,7 @@ defmodule Eclipse.ChainLatencyBench do
     assert p95_ms <= 1.0, "p95 was #{p95_ms}ms with 0 triggers (threshold: 1.0ms)"
   end
 
-  test "Req. 11 — p95 ≤ 5ms and p99 ≤ 10ms with 100 triggers over 10K events (REVIEW REVISION — source-bucketed ETS)" do
+  test "Req. 11 — p95 ≤ 5ms and p99 ≤ 10ms with 100 triggers over 10K events (source-bucketed ETS)" do
     register_n_triggers(100)
     :erlang.garbage_collect()
 
@@ -195,9 +186,8 @@ defmodule Eclipse.ChainLatencyBench do
       )
     end
 
-    # REVIEW REVISION: with the source-bucketed layout the line segment only
-    # walks 50 rows (in :eclipse_triggers_line), not 100 in a combined table.
-    # This is the Concern #2 contingency pre-applied in Plan 05.
+    # With the source-bucketed layout the line segment only walks 50 rows (in
+    # :eclipse_triggers_line), not 100 in a combined table.
     assert p95_ms <= 5.0,
            "p95 was #{p95_ms}ms with 100 triggers (50 line + 50 gmcp); threshold: 5.0ms"
 

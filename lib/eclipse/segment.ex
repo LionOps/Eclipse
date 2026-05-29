@@ -1,32 +1,29 @@
 defmodule Eclipse.Segment do
   @moduledoc """
   Unified stream-data segment carrying line/prompt/gmcp events through the
-  middleware chain (Phase 05.2). Single struct shape replaces the historical
-  per-type carrier types from Phase 5/5.1.
+  middleware chain. Single struct shape — flat per-type body fields, mostly
+  nil for the non-applicable type.
 
-  Decisions implemented here:
-    D-16: Flat-fields encoding, mostly nil per type. Pattern matching is
-          direct — no tagged tuples to destructure. Per-type body fields
-          (`raw_text`/`stripped_text` for `:line`/`:prompt`; `header`/`body`
-          for `:gmcp`) are simply nil for the other types.
-    D-17: Struct named `Eclipse.Segment` (not `Eclipse.Event`). Reason:
-          "Event" overloads with Phase 7 PubSub events; this struct
-          represents a stream data segment.
-    D-18: `flags` is an open `MapSet` of atoms. Only `:gag` is acted on
-          in 5.2 — the forward step skips emitting bytes when set.
-          Middleware MAY set advisory flags freely; they are ignored
-          unless someone reads them. Future flags can be added without
-          struct schema changes.
-    D-19: No connection-pid or generic `:meta` field. Connection context
-          is implicit via `self()` (the chain runs in the
-          ConnectionHandler process). Multi-connection routing concerns
-          are deferred to Phase 8+.
+  Design notes:
+    * Flat-fields encoding, mostly nil per type. Pattern matching is direct —
+      no tagged tuples to destructure. Per-type body fields
+      (`raw_text`/`stripped_text` for `:line`/`:prompt`; `header`/`body` for
+      `:gmcp`) are simply nil for the other types.
+    * Named `Eclipse.Segment` (not `Eclipse.Event`): "Event" overloads with
+      PubSub events; this struct represents a stream data segment.
+    * `flags` is an open `MapSet` of atoms. Only `:gag` is acted on — the
+      forward step skips emitting bytes when it is set. Middleware MAY set
+      advisory flags freely; they are ignored unless someone reads them. New
+      flags can be added without struct schema changes.
+    * No connection-pid or generic `:meta` field. Connection context is implicit
+      via `self()` (the chain runs in the ConnectionHandler process).
+      Multi-connection routing concerns are out of scope.
 
   Fields:
     type           - :line | :prompt | :gmcp
     source         - :server | :client
-    flags          - MapSet of atoms (per D-18; `MapSet.new()` at construction,
-                     never nil at runtime)
+    flags          - MapSet of atoms (`MapSet.new()` at construction, never nil
+                     at runtime)
     raw_text       - populated for :line, :prompt; nil for :gmcp
     stripped_text  - populated for :line, :prompt; nil for :gmcp
     header         - populated for :gmcp; nil for :line, :prompt
@@ -34,7 +31,7 @@ defmodule Eclipse.Segment do
                      nil for :line, :prompt
     terminator     - per-segment terminator bytes for :line; nil falls back to
                      "\\r\\n" in encode/1; populated by Eclipse.LineBuffer in
-                     client-direction mode (Plan 03). Phase 6 D-07.
+                     client-direction mode.
 
   Constructors initialize `flags: MapSet.new()` so callers never observe a
   nil flag set. `@enforce_keys [:type, :source]` — `:flags` is set at
@@ -129,13 +126,13 @@ defmodule Eclipse.Segment do
   end
 
   @doc """
-  Returns `true` iff the `:gag` flag is in the segment's flags MapSet
-  (per D-18). False for empty flags or any flag set without `:gag`.
+  Returns `true` iff the `:gag` flag is in the segment's flags MapSet.
+  False for empty flags or any flag set without `:gag`.
 
-  Phase 05.3 D-17 (WR-04): defensive nil-flags head. All public constructors
-  (`line/3`, `prompt/3`, `gmcp/3`) initialize flags via `MapSet.new()`, but
-  a future contributor who builds a segment via raw struct syntax without
-  the explicit flag would crash here. Belt-and-suspenders.
+  The defensive nil-flags head exists because, although all public constructors
+  (`line/3`, `prompt/3`, `gmcp/3`) initialize flags via `MapSet.new()`, a
+  contributor who builds a segment via raw struct syntax without the explicit
+  flag would otherwise crash here.
   """
   @spec gagged?(t()) :: boolean()
   def gagged?(%__MODULE__{flags: nil}), do: false
@@ -145,14 +142,13 @@ defmodule Eclipse.Segment do
   Encode a segment back to wire bytes for the forward step.
 
     * `:line`   — appends the segment's `:terminator` to `raw_text`, falling
-                  back to `\\r\\n` (RFC 854) when nil. Phase 6 D-07: client-
-                  direction segments populate `:terminator` from the captured
-                  terminator bytes (Mudlet sends `\\n`; some clients send
-                  `\\r\\n`); server-direction segments leave it nil.
+                  back to `\\r\\n` (RFC 854) when nil. Client-direction segments
+                  populate `:terminator` from the captured terminator bytes
+                  (Mudlet sends `\\n`; some clients send `\\r\\n`);
+                  server-direction segments leave it nil.
     * `:prompt` — returns `raw_text` verbatim. The caller (ConnectionHandler)
-                  re-emits `IAC GA` or `IAC EOR` after this byte stream per
-                  Pitfall 9. The `:terminator` field is :line-only and ignored
-                  here.
+                  re-emits `IAC GA` or `IAC EOR` after this byte stream. The
+                  `:terminator` field is :line-only and ignored here.
     * `:gmcp`   — wraps `header` (and JSON body, if present) in
                   `<IAC SB GMCP> ... <IAC SE>` per the GMCP subnegotiation
                   envelope.
@@ -169,8 +165,8 @@ defmodule Eclipse.Segment do
     do: encode_gmcp(h, " " <> Jason.encode!(body))
 
   defp encode_gmcp(header, suffix) when is_binary(header) do
-    # ME-04 — RFC 855 §3 requires literal `0xFF` (IAC) bytes inside a
-    # subnegotiation payload to be escaped as `0xFF 0xFF`. JSON bodies for
+    # RFC 855 §3 requires literal `0xFF` (IAC) bytes inside a subnegotiation
+    # payload to be escaped as `0xFF 0xFF`. JSON bodies for
     # the typical GMCP packages don't contain `0xFF`, but a malicious or
     # malformed payload could; escape unconditionally so the proxy can't be
     # tricked into prematurely terminating the subneg.
@@ -185,11 +181,11 @@ defmodule Eclipse.Segment do
   the start of a new IAC sequence, prematurely terminating the subneg.
   """
   @spec escape_iac(binary()) :: binary()
-  # WR-10 — `:binary.replace/4` runs in BIF (single linear scan, no
-  # intermediate allocations). The previous recursive `<<a>> <> escape_iac(rest)`
-  # form was O(n²) on payload length because each binary concat allocated
-  # a new binary and copied both sides — surfaced on the connection
-  # hot-path for every GMCP segment encode + every catch-all subneg encode.
+  # `:binary.replace/4` runs as a BIF (single linear scan, no intermediate
+  # allocations). A recursive `<<a>> <> escape_iac(rest)` form would be O(n²) on
+  # payload length — each binary concat allocates a new binary and copies both
+  # sides — which matters on the connection hot path: this runs for every GMCP
+  # segment encode and every catch-all subneg encode.
   def escape_iac(bin) when is_binary(bin) do
     :binary.replace(bin, <<0xFF>>, <<0xFF, 0xFF>>, [:global])
   end

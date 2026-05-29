@@ -1,16 +1,15 @@
-# Phase 6 STR-07 Req. 8 acceptance — Eclipse.Ping → Eclipse.Pong round-trip.
-# Wave 0 RED scaffold un-skipped by Plan 07. Each test exercises the full
-# bidirectional pipeline:
+# STR-07 Req. 8 acceptance — Eclipse.Ping → Eclipse.Pong round-trip.
+# Each test exercises the full bidirectional pipeline:
 #
 #   client TCP `Eclipse.Ping {}` wire bytes
-#     → state.client_parser (Eclipse.TelnetParser feed)        [Plan 06 Task 2]
-#     → process_client_events/2 :subneg @gmcp arm              [Plan 06 Task 2]
-#     → Eclipse.GmcpParser.parse + source: :client override    [Plan 06 Task 2]
-#     → state.client_chain (TriggerDispatcher bidirectional)   [Plan 04A]
-#     → oc_match {:gmcp, "Eclipse.Ping"}, :client, :gag        [Plan 05]
-#     → 5-tuple notify {:trigger_match, :on_ping, ctx, seg, conn_pid} [Plan 04B]
-#     → Eclipse.Plugins.Ping.on_ping/4 (arity-4 dispatch)      [Plan 05 + 07]
-#     → Eclipse.ConnectionHandler.inject(conn_pid, pong)        [Plan 06 Task 1]
+#     → state.client_parser (Eclipse.TelnetParser feed)
+#     → process_client_events/2 :subneg @gmcp arm
+#     → Eclipse.GmcpParser.parse + source: :client override
+#     → state.client_chain (TriggerDispatcher bidirectional)
+#     → oc_match {:gmcp, "Eclipse.Ping"}, :client, :gag
+#     → 5-tuple notify {:trigger_match, :on_ping, ctx, seg, conn_pid}
+#     → Eclipse.Plugins.Ping.on_ping/4 (arity-4 dispatch)
+#     → Eclipse.ConnectionHandler.inject(conn_pid, pong)
 #     → handle_info({:inject, %Segment{source: :server} = pong}, state)
 #     → encode_with_terminator → state.transport.send(client_socket, bytes)
 #
@@ -66,7 +65,7 @@ defmodule Eclipse.EclipsePingTest do
         Map.merge(s, %{monitors: %{}, owners_index: %{}})
       end)
 
-      # HI-02 — chain skeletons are in ETS now, not GS state.
+      # Chain skeletons live in ETS, not GS state.
       case :ets.whereis(:eclipse_chain_skeletons) do
         :undefined -> :ok
         _ -> :ets.delete_all_objects(:eclipse_chain_skeletons)
@@ -75,11 +74,10 @@ defmodule Eclipse.EclipsePingTest do
 
     # Start Eclipse.Plugins.Ping under PluginSupervisor synchronously so its
     # oc_match decorator registers BEFORE the test fires bytes through the
-    # chain. The Application autoload prefix (D-12) loads Ping at boot, but
-    # the setup above wipes the chain skeletons + drains the buckets — so we
-    # start a fresh Ping instance here and let init/1 →
-    # __eclipse_register_chains__/0 re-register the oc_match decorator in
-    # the now-empty buckets.
+    # chain. The Application autoload prefix loads Ping at boot, but the setup
+    # above wipes the chain skeletons + drains the buckets — so we start a
+    # fresh Ping instance here and let init/1 → __eclipse_register_chains__/0
+    # re-register the oc_match decorator in the now-empty buckets.
     ping_pid =
       case Eclipse.PluginSupervisor.start_plugin(Eclipse.Plugins.Ping, []) do
         {:ok, pid} ->

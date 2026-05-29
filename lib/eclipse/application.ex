@@ -16,7 +16,6 @@ defmodule Eclipse.Application do
       # PluginManager is the ETS heir for the trigger tables, so it MUST start
       # before TriggerDispatcher whose `handle_continue(:create_tables, _)`
       # uses Process.whereis(Eclipse.PluginManager) to wire the heir option.
-      # (Pitfall 3 + Open Question 4 ordering.)
       Eclipse.PluginManager,
       Eclipse.Middleware.TriggerDispatcher,
       Eclipse.Listener.child_spec(port: listen_port)
@@ -55,13 +54,13 @@ defmodule Eclipse.Application do
   #   2. Profile path (production) — load profile TOML from disk, merge
   #      per-plugin config + persisted state, build the autoload list.
   #      Eclipse.Plugins.Ping is prepended to the autoload list so it ships
-  #      regardless of profile contents (D-12).
+  #      regardless of profile contents.
   defp resolve_startup_config do
     if Application.get_env(:eclipse, :framework_plugins_only, false) do
       listen_port = Application.get_env(:eclipse, :listen_port, 7777)
       {listen_port, [{Eclipse.Plugins.Ping, []}]}
     else
-      # Load profile: CLI arg → ECLIPSE_PROFILE env → crash with clear message (D-04)
+      # Load profile: CLI arg → ECLIPSE_PROFILE env → crash with clear message.
       profile_name = resolve_profile_name()
 
       {:ok, profile} =
@@ -127,9 +126,9 @@ defmodule Eclipse.Application do
           end
         end)
 
-      # Phase 6 D-12 — Eclipse.Plugins.Ping is framework-shipped (D-12 says
-      # "regular plugin module" but autoloaded by Application, not opt-in via
-      # profile autoload). Prepended so it loads regardless of profile.
+      # Eclipse.Plugins.Ping is framework-shipped: a regular plugin module, but
+      # autoloaded by Application rather than opt-in via profile autoload.
+      # Prepended so it loads regardless of profile.
       plugin_list = [{Eclipse.Plugins.Ping, []} | profile_plugins]
 
       {listen_port, plugin_list}

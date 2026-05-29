@@ -1,14 +1,10 @@
 defmodule Eclipse.TriggersTest do
   @moduledoc """
-  Phase 05.2 contract-test scaffold for **Req. 7** (trigger registry) and
-  **Req. 8** (declarative `@trigger` + imperative `Eclipse.Triggers` API).
+  Contract tests for **Req. 7** (trigger registry) and **Req. 8**
+  (declarative chain decorators + imperative `Eclipse.Triggers` API).
 
-  Covers the D-26 tagged-tuple error contract, Process.monitor cleanup on
-  owner death (D-23), and the declarative-to-imperative compile path.
-
-  Plan 05 Task 1: docstring + struct existence tests un-pended.
-  Plan 05 Task 2: register/unregister/update/owner-death tests un-pended (need
-  TriggerDispatcher live to exercise the full path).
+  Covers the tagged-tuple error contract, Process.monitor cleanup on owner
+  death, and the declarative-to-imperative compile path.
   """
   use ExUnit.Case, async: false
   @moduletag :triggers
@@ -43,8 +39,8 @@ defmodule Eclipse.TriggersTest do
       )
 
       # Reset the dispatcher's monitors + owners_index so prior tests' :DOWN
-      # cleanup doesn't bleed into this test. HI-02 — chain skeletons live in
-      # ETS now (`:eclipse_chain_skeletons`), not GS state; clear that table
+      # cleanup doesn't bleed into this test. Chain skeletons live in ETS
+      # (`:eclipse_chain_skeletons`), not GenServer state; clear that table
       # too if it exists.
       :sys.replace_state(Eclipse.Middleware.TriggerDispatcher, fn s ->
         Map.merge(s, %{monitors: %{}, owners_index: %{}})
@@ -75,7 +71,7 @@ defmodule Eclipse.TriggersTest do
     end)
   end
 
-  describe "Eclipse.Trigger struct (Plan 05 Task 1)" do
+  describe "Eclipse.Trigger struct" do
     test "%Eclipse.Trigger{} struct exists with required fields" do
       t = %T{
         id: :foo,
@@ -94,7 +90,7 @@ defmodule Eclipse.TriggersTest do
       assert t.owner == self()
     end
 
-    test "@enforce_keys [:id, :source, :pattern, :owner] (D-23)" do
+    test "@enforce_keys [:id, :source, :pattern, :owner]" do
       assert_raise ArgumentError, fn ->
         struct!(Eclipse.Trigger, %{id: :foo, source: :line, pattern: ~r/x/})
       end
@@ -106,8 +102,8 @@ defmodule Eclipse.TriggersTest do
     end
   end
 
-  describe "Eclipse.Trigger :direction field (Phase 6 D-05)" do
-    test "default :direction is :server (preserves 5.2 callers)" do
+  describe "Eclipse.Trigger :direction field" do
+    test "default :direction is :server" do
       t = %T{id: :foo, source: :line, pattern: ~r/x/, owner: self()}
       assert t.direction == :server
     end
@@ -123,31 +119,31 @@ defmodule Eclipse.TriggersTest do
     end
 
     test ":direction is NOT in @enforce_keys (default :server makes it non-load-bearing)" do
-      # Constructing without :direction MUST succeed; only the original 5.2
+      # Constructing without :direction MUST succeed; only the
       # enforce_keys [:id, :source, :pattern, :owner] are required.
       t = struct!(Eclipse.Trigger, %{id: :z, source: :line, pattern: ~r/x/, owner: self()})
       assert t.direction == :server
     end
   end
 
-  describe "Eclipse.Triggers @moduledoc REVIEW REVISION warnings" do
-    test "@moduledoc warns about {:replace, fn} hot path (gemini Concern, MEDIUM)" do
+  describe "Eclipse.Triggers @moduledoc warnings" do
+    test "@moduledoc warns about {:replace, fn} hot path" do
       {:docs_v1, _, _, _, %{"en" => moduledoc}, _, _} =
         Code.fetch_docs(Eclipse.Triggers)
 
       assert moduledoc =~ "MUST NOT block",
-             "moduledoc must contain literal 'MUST NOT block' (REVIEW REVISION hot-path warning)"
+             "moduledoc must contain literal 'MUST NOT block' (hot-path warning)"
 
       assert moduledoc =~ "hot path",
              "moduledoc must contain literal 'hot path'"
     end
 
-    test "@moduledoc warns about imperative-trigger volatility (gemini Concern, LOW)" do
+    test "@moduledoc warns about imperative-trigger volatility" do
       {:docs_v1, _, _, _, %{"en" => moduledoc}, _, _} =
         Code.fetch_docs(Eclipse.Triggers)
 
       assert moduledoc =~ "imperative",
-             "moduledoc must contain literal 'imperative' (REVIEW REVISION volatility warning)"
+             "moduledoc must contain literal 'imperative' (volatility warning)"
 
       assert moduledoc =~ "lost",
              "moduledoc must contain literal 'lost'"
@@ -171,16 +167,16 @@ defmodule Eclipse.TriggersTest do
     end
   end
 
-  describe "Eclipse.Triggers public API (Plan 05 Task 2 — needs dispatcher)" do
+  describe "Eclipse.Triggers public API (needs dispatcher)" do
     @describetag :needs_dispatcher
 
-    test "register/1 returns {:ok, id} on success and {:error, :duplicate} on duplicate (D-26)" do
+    test "register/1 returns {:ok, id} on success and {:error, :duplicate} on duplicate" do
       t = %T{id: :foo, source: :line, pattern: ~r/x/, owner: self()}
       assert {:ok, :foo} = Eclipse.Triggers.register(t)
       assert {:error, :duplicate} = Eclipse.Triggers.register(t)
     end
 
-    test "register/1 returns {:error, :invalid_pattern} for source/pattern mismatch (D-12 runtime equivalent)" do
+    test "register/1 returns {:error, :invalid_pattern} for source/pattern mismatch" do
       bad_line = %T{id: :bad_line, source: :line, pattern: "string-not-regex", owner: self()}
       assert {:error, :invalid_pattern} = Eclipse.Triggers.register(bad_line)
 
@@ -201,7 +197,7 @@ defmodule Eclipse.TriggersTest do
       assert {:error, :invalid_effect} = Eclipse.Triggers.register(bad)
     end
 
-    test "unregister/1 returns :ok on success and {:error, :not_found} on unknown id (D-26)" do
+    test "unregister/1 returns :ok on success and {:error, :not_found} on unknown id" do
       t = %T{id: :unr, source: :line, pattern: ~r/x/, owner: self()}
       {:ok, :unr} = Eclipse.Triggers.register(t)
       assert :ok = Eclipse.Triggers.unregister(:unr)
@@ -231,13 +227,13 @@ defmodule Eclipse.TriggersTest do
 
       # Easier: register a trigger owned by self() and unregister with explicit
       # owner = self(). The second-arity is exercised; cross-plugin semantics
-      # are pinned by the API surface (D-23 keyed by {owner, id}).
+      # are pinned by the API surface (keyed by {owner, id}).
       t2 = %T{id: :cross2, source: :line, pattern: ~r/x/, owner: self()}
       {:ok, :cross2} = Eclipse.Triggers.register(t2)
       assert :ok = Eclipse.Triggers.unregister(:cross2, self())
     end
 
-    test "update/2 returns :ok / {:error, :not_found} and does NOT leak Process.monitor refs (Pitfall 7)" do
+    test "update/2 returns :ok / {:error, :not_found} and does NOT leak Process.monitor refs" do
       t = %T{id: :upd, source: :line, pattern: ~r/before/, owner: self()}
       {:ok, :upd} = Eclipse.Triggers.register(t)
 
@@ -259,7 +255,7 @@ defmodule Eclipse.TriggersTest do
         |> map_size()
 
       assert monitors_before == monitors_after,
-             "update/2 must NOT call Process.monitor (Pitfall 7); monitor count changed"
+             "update/2 must NOT call Process.monitor; monitor count changed"
 
       assert {:error, :not_found} = Eclipse.Triggers.update(:nope, pattern: ~r/x/)
     end
@@ -282,7 +278,7 @@ defmodule Eclipse.TriggersTest do
                :ets.lookup(:eclipse_triggers_server_gmcp, {self(), :mover})
     end
 
-    test "owner death: :DOWN handler removes all rows owned by dead pid across ALL THREE server-source tables (D-23 + REVIEW REVISION)" do
+    test "owner death: :DOWN handler removes all rows owned by dead pid across ALL THREE server-source tables" do
       parent = self()
 
       {:ok, owner_pid} =
@@ -344,7 +340,7 @@ defmodule Eclipse.TriggersTest do
                end)
     end
 
-    test "all_for_source/2 returns triggers from exactly one direction-tagged source-bucketed ETS table (Plan 04A — D-04)" do
+    test "all_for_source/2 returns triggers from exactly one direction-tagged source-bucketed ETS table" do
       # Register one of each source under default direction :server.
       {:ok, :l} =
         Eclipse.Triggers.register(%T{id: :l, source: :line, pattern: ~r/x/, owner: self()})
@@ -373,7 +369,7 @@ defmodule Eclipse.TriggersTest do
       assert :ets.whereis(:eclipse_triggers_client_gmcp) != :undefined
     end
 
-    test "all_rows_for_source/2 returns rows from all six direction-tagged buckets (Plan 04B)" do
+    test "all_rows_for_source/2 returns rows from all six direction-tagged buckets" do
       # all_rows_for_source/2 is the chain-cursor-aware variant of all_for_source/2:
       # it returns BOTH %Eclipse.Trigger{} rows AND chain-marker maps, so the
       # dispatcher can drive the regular trigger branch and the chain-advance
@@ -441,7 +437,7 @@ defmodule Eclipse.TriggersTest do
       assert [%T{id: :cg}] = Eclipse.Triggers.all_rows_for_source(:client, :gmcp)
     end
 
-    test "Req. 8 — declarative match decorators compile to register_chain/1 calls executed at plugin start (Phase 6)" do
+    test "Req. 8 — declarative match decorators compile to register_chain/1 calls executed at plugin start" do
       Process.register(self(), :req8_target)
 
       on_exit(fn ->
@@ -452,7 +448,7 @@ defmodule Eclipse.TriggersTest do
         GenServer.start_link(Eclipse.TestPlugin.ReactiveVitals, target: :req8_target)
 
       # Plugin's init/1 should have registered both chains (one :line, one :gmcp)
-      # via __eclipse_register_chains__/0. Phase 6 chains live in the dispatcher's
+      # via __eclipse_register_chains__/0. Chains live in the dispatcher's
       # chain_skeletons GS state keyed by {owner, chain_id}.
       ids = chain_ids_for_owner(pid)
       assert :on_health in ids
@@ -461,7 +457,7 @@ defmodule Eclipse.TriggersTest do
       GenServer.stop(pid)
     end
 
-    test "Req. 8 — plugin restart re-registers static match declarations automatically (Phase 6)" do
+    test "Req. 8 — plugin restart re-registers static match declarations automatically" do
       {:ok, pid1} = GenServer.start_link(Eclipse.TestPlugin.ReactiveVitals, [])
       assert :on_health in chain_ids_for_owner(pid1)
       GenServer.stop(pid1)
@@ -483,31 +479,29 @@ defmodule Eclipse.TriggersTest do
     end
 
     # Helper: extract chain ids for a given owner pid from the dispatcher's
-    # `:eclipse_chain_skeletons` ETS table (HI-02 — was GS state pre-fix).
+    # `:eclipse_chain_skeletons` ETS table.
     defp chain_ids_for_owner(owner_pid) do
       :ets.match(:eclipse_chain_skeletons, {{owner_pid, :"$1"}, :_})
       |> Enum.map(fn [chain_id] -> chain_id end)
     end
   end
 
-  # Phase 6 Plan 04A — bidirectional ETS layout (D-04) + register_chain/1 (D-01).
-  # This describe block locks the new public surface that 04A introduces:
-  #   * Eclipse.Triggers.all_for_source/2 — six direction-tagged clauses replacing
-  #     the 5.2 all_for_source/1 entry point (clean shape change per Project
-  #     Assumption — no backwards compatibility required).
+  # Bidirectional ETS layout + register_chain/1.
+  # This describe block locks the public surface:
+  #   * Eclipse.Triggers.all_for_source/2 — six direction-tagged clauses (one
+  #     per `{direction, source}` pair).
   #   * Eclipse.Triggers.register_chain/1 — accepts an %Eclipse.Chain{} skeleton,
-  #     stores it in the `:eclipse_chain_skeletons` ETS table (HI-02 — moved
-  #     out of GS state to keep the cursor-walk hot path free of GenServer
-  #     hops, per D-07), and writes either a regular %Eclipse.Trigger{} row
-  #     (length-1 fast path) or a chain-marker map (length-N) into the
-  #     appropriate direction-tagged bucket.
-  #   * owners_index migration — keys move from {source, id} to
-  #     {direction, source, id} so :DOWN cleanup walks the new 6-bucket layout
-  #     correctly. No back-compat shim per Project Assumption.
-  describe "Phase 6 Plan 04A — all_for_source/2 (D-04) + register_chain/1 (D-01)" do
+  #     stores it in the `:eclipse_chain_skeletons` ETS table (kept out of GS
+  #     state to keep the cursor-walk hot path free of GenServer hops), and
+  #     writes either a regular %Eclipse.Trigger{} row (length-1 fast path) or
+  #     a chain-marker map (length-N) into the appropriate direction-tagged
+  #     bucket.
+  #   * owners_index — keys are {direction, source, id} so :DOWN cleanup walks
+  #     the 6-bucket layout correctly.
+  describe "all_for_source/2 + register_chain/1" do
     @describetag :needs_dispatcher
 
-    test "all_for_source/2 returns the :server / :line bucket (default direction for 5.2 callers)" do
+    test "all_for_source/2 returns the :server / :line bucket (default direction when :direction omitted)" do
       {:ok, _} =
         Eclipse.Triggers.register(%T{
           id: :sl,
@@ -572,7 +566,7 @@ defmodule Eclipse.TriggersTest do
       )
     end
 
-    test "register_chain/1 length-1: stores skeleton + inserts chain-marker row (Plan 04B unified marker shape)" do
+    test "register_chain/1 length-1: stores skeleton + inserts chain-marker row" do
       chain = %Eclipse.Chain{
         id: :hello_world,
         owner: self(),
@@ -587,11 +581,11 @@ defmodule Eclipse.TriggersTest do
 
       assert {:ok, :hello_world} = Eclipse.Triggers.register_chain(chain)
 
-      # Plan 04B unified the registration shape: both length-1 and length-N
-      # chains land as chain-marker maps. Length-1 takes the D-03 fast path
-      # inside maybe_start_chain (no cursor write); length-N writes a cursor.
-      # `all_for_source/2` (filtered by %Eclipse.Trigger{}) returns empty for
-      # the chain bucket; `all_rows_for_source/2` returns the marker.
+      # Both length-1 and length-N chains land as chain-marker maps. Length-1
+      # takes the fast path inside maybe_start_chain (no cursor write); length-N
+      # writes a cursor. `all_for_source/2` (filtered by %Eclipse.Trigger{})
+      # returns empty for the chain bucket; `all_rows_for_source/2` returns the
+      # marker.
       assert [] = Eclipse.Triggers.all_for_source(:server, :line)
 
       [{_key, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :hello_world})
@@ -600,8 +594,8 @@ defmodule Eclipse.TriggersTest do
       assert row[:step_count] == 1
       assert row[:effect] == :gag
 
-      # HI-02 — skeleton is stored in the `:eclipse_chain_skeletons` ETS
-      # table, not GS state. Read the row directly to confirm.
+      # Skeleton is stored in the `:eclipse_chain_skeletons` ETS table, not GS
+      # state. Read the row directly to confirm.
       assert [{{_, :hello_world}, %Eclipse.Chain{step_count: 1}}] =
                :ets.lookup(:eclipse_chain_skeletons, {self(), :hello_world})
     end
@@ -626,8 +620,8 @@ defmodule Eclipse.TriggersTest do
       assert {:ok, :combo} = Eclipse.Triggers.register_chain(chain)
 
       # Length-N writes a chain-marker map (NOT a %Eclipse.Trigger{}) into the
-      # bucket. Plan 04A's apply_trigger/2 ignores chain markers — they sit
-      # inert until 04B's process/2 branch picks them up.
+      # bucket. apply_trigger/2 ignores chain markers — they sit inert until
+      # the process/2 chain-advance branch picks them up.
       [{_key, row}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :combo})
 
       assert is_map(row)
@@ -636,7 +630,7 @@ defmodule Eclipse.TriggersTest do
       assert row[:step_count] == 3
       assert row[:owner] == self()
 
-      # HI-02 — skeleton is stored in `:eclipse_chain_skeletons` ETS.
+      # Skeleton is stored in `:eclipse_chain_skeletons` ETS.
       assert [{{_, :combo}, %Eclipse.Chain{step_count: 3}}] =
                :ets.lookup(:eclipse_chain_skeletons, {self(), :combo})
     end
@@ -659,9 +653,9 @@ defmodule Eclipse.TriggersTest do
     end
 
     test "register_chain/1 rejects multi-step :gag with {:error, :effect_requires_length_1}" do
-      # Runtime half of the length-1-only rule for `:gag` (PR 19 #10). The
-      # macro path raises CompileError; this path returns a tagged-tuple
-      # error per D-26. Without this guard, direct `register_chain/1`
+      # Runtime half of the length-1-only rule for `:gag`. The macro path
+      # raises CompileError; this path returns a tagged-tuple error.
+      # Without this guard, direct `register_chain/1`
       # callers (tests, future PubSub hooks) could register a shape the
       # macro forbids — on a multi-step chain only the terminator frame
       # would be gagged, leaving prior frames visible, which is never the
@@ -740,12 +734,12 @@ defmodule Eclipse.TriggersTest do
       assert {:ok, :len1_repl} = Eclipse.Triggers.register_chain(length_1_replace)
     end
 
-    test "register_chain/1 validates EVERY step's pattern, not just the first (WR-01)" do
-      # WR-01 regression: a length-N chain whose middle or terminator step has
-      # a malformed pattern (e.g. binary instead of Regex for source: :line)
-      # used to slip past registration. The cursor walk's match_chain_step/3
-      # would then silently :nomatch on every segment, leaving the chain
-      # holding open forever. Reject such chains at registration.
+    test "register_chain/1 validates EVERY step's pattern, not just the first" do
+      # A length-N chain whose middle or terminator step has a malformed
+      # pattern (e.g. binary instead of Regex for source: :line) must be
+      # rejected at registration. Otherwise the cursor walk's match_chain_step/3
+      # would silently :nomatch on every segment, leaving the chain holding
+      # open forever.
       bad_mid_step = %Eclipse.Chain{
         id: :bad_mid,
         owner: self(),
@@ -783,7 +777,7 @@ defmodule Eclipse.TriggersTest do
       assert {:error, :invalid_pattern} = Eclipse.Triggers.register_chain(bad_terminator)
     end
 
-    test "register_chain/1 rejects steps WITHOUT a :modifiers key (PR 19 third-pass WARNING)" do
+    test "register_chain/1 rejects steps WITHOUT a :modifiers key" do
       # The cursor walk in chain_runner.ex accesses `step.modifiers` via dot
       # syntax at 4 hot-path sites. Pre-fix, `validate_chain_step/1` defaulted
       # missing :modifiers to %{} via `Map.get(step, :modifiers, %{})` — so a
@@ -828,11 +822,11 @@ defmodule Eclipse.TriggersTest do
                Eclipse.Triggers.register_chain(missing_modifiers_gmcp)
     end
 
-    test "register_chain/1 rejects steps with malformed :modifiers (IN-06)" do
-      # IN-06 regression: a step whose :modifiers map has a non-boolean
-      # :repeating or a non-list-of-atoms :multimatch used to register cleanly
-      # and silently misbehave at runtime. Reject at registration with the
-      # tagged-tuple error :invalid_modifiers (see D-26).
+    test "register_chain/1 rejects steps with malformed :modifiers" do
+      # A step whose :modifiers map has a non-boolean :repeating or a
+      # non-list-of-atoms :multimatch must be rejected at registration with the
+      # tagged-tuple error :invalid_modifiers — otherwise it registers cleanly
+      # and silently misbehaves at runtime.
       bad_repeating = %Eclipse.Chain{
         id: :bad_repeating,
         owner: self(),
@@ -883,7 +877,7 @@ defmodule Eclipse.TriggersTest do
 
       assert {:ok, :alias_kk} = Eclipse.Triggers.register_chain(chain)
 
-      # Plan 04B — chains land as chain markers regardless of length. Filtered
+      # Chains land as chain markers regardless of length. Filtered
       # all_for_source/2 returns empty; raw ETS lookup confirms the marker is
       # in the client/line bucket.
       assert [] = Eclipse.Triggers.all_for_source(:client, :line)
@@ -965,25 +959,20 @@ defmodule Eclipse.TriggersTest do
                    :ets.lookup(:eclipse_triggers_server_gmcp, {owner_pid, :t3}) == []
                end)
 
-      # HI-02 — chain skeletons cleaned up from `:eclipse_chain_skeletons` ETS.
+      # Chain skeletons cleaned up from `:eclipse_chain_skeletons` ETS.
       assert :ets.lookup(:eclipse_chain_skeletons, {owner_pid, :s1}) == []
       assert :ets.lookup(:eclipse_chain_skeletons, {owner_pid, :c2}) == []
     end
   end
 
   # ==========================================================================
-  # Phase 6.2 — RED test stubs for lifecycle API, arming API, and register_chain
-  # length-1 enforcement. All describes are skipped until downstream plans
-  # (Plan 03 structs, Plan 04 API, Plan 05 validation) land the production code.
+  # Lifecycle API, arming API, and register_chain length-1 enforcement.
   #
-  # Skip pattern: @tag :skip above each describe + @describetag :skip inside
-  # (belt-and-suspenders per Phase 6 Plan 01 precedent).
-  #
-  # No `:disabled` error tag referenced anywhere — per D-09, the error set for
-  # arming API is {:error, :not_found | :incompatible_with_conditional | :requires_length_1}.
+  # The error set for the arming API is
+  # {:error, :not_found | :incompatible_with_conditional | :requires_length_1}.
   # ==========================================================================
 
-  describe "Phase 6.2 — Eclipse.Triggers enable/disable lifecycle" do
+  describe "Eclipse.Triggers enable/disable lifecycle" do
     @tag :needs_dispatcher
     test "enable(id) on a registered Trigger returns :ok and ETS row has enabled: true (Req 3)" do
       {:ok, :en01} =
@@ -1098,7 +1087,7 @@ defmodule Eclipse.TriggersTest do
     end
   end
 
-  describe "Phase 6.2 — Eclipse.Triggers enable_all/disable_all bulk lifecycle" do
+  describe "Eclipse.Triggers enable_all/disable_all bulk lifecycle" do
     @tag :needs_dispatcher
     test "disable_all() flips all 5 caller-owned rows to enabled: false; returns :ok (Req 4 acceptance)" do
       # Register 3 triggers + 2 chains = 5 rows across multiple buckets
@@ -1259,7 +1248,7 @@ defmodule Eclipse.TriggersTest do
     end
   end
 
-  describe "Phase 6.2 — Eclipse.Triggers gag_once / replace_once arming API" do
+  describe "Eclipse.Triggers gag_once / replace_once arming API" do
     @tag :needs_dispatcher
     test "gag_once(id) on Trigger with effect: :none returns :ok; ETS row has effect: :gag_once, original_effect: :none (Req 8 acceptance row 1)" do
       {:ok, :go01} =
@@ -1383,7 +1372,7 @@ defmodule Eclipse.TriggersTest do
     end
   end
 
-  describe "Phase 6.2 — Eclipse.Triggers.register_chain/1 length-1 enforcement for one-shot effects" do
+  describe "Eclipse.Triggers.register_chain/1 length-1 enforcement for one-shot effects" do
     @tag :needs_dispatcher
     test "register_chain with step_count: 2 and effect: :gag_once returns {:error, :effect_requires_length_1} (Req 11 + SPEC row 20)" do
       result =
@@ -1426,21 +1415,17 @@ defmodule Eclipse.TriggersTest do
   end
 
   # ==========================================================================
-  # Phase 6.2 — UAT regression (ROADMAP targets 1-9 + chain-marker one-shot
-  # coverage). 12 named tests asserting the four-piece ROADMAP scope
-  # (lifecycle + spec-opt + gag_once + replace_once) end-to-end against the
-  # shipped surface from Plans 02-05. No skip tags — these are GREEN tests.
-  #
-  # UAT-1 through UAT-9: ROADMAP §"UAT regression targets" items 1-9.
-  # UAT-10 through UAT-12: cross-AI review Finding #2 (06.2-REVIEWS.md) —
-  #   declarative oc_match + gag_once path, imperative register_chain
-  #   length-1 one-shot path, and D-08 orthogonality via imperative chain.
+  # End-to-end acceptance regression: lifecycle + spec-opt + gag_once +
+  # replace_once across the full trigger/chain surface. The last three tests
+  # cover the declarative oc_match + gag_once path, the imperative
+  # register_chain length-1 one-shot path, and enable/effect orthogonality via
+  # an imperative chain.
   # ==========================================================================
 
-  describe "Phase 6.2 — UAT regression (ROADMAP targets 1-9 + chain-marker one-shot coverage)" do
+  describe "acceptance regression (lifecycle + one-shot effects)" do
     @describetag :needs_dispatcher
 
-    test "UAT-1: length-1 trigger lifecycle (enabled: false → enable → disable → no-notify resumes)" do
+    test "length-1 trigger lifecycle (enabled: false → enable → disable → no-notify resumes)" do
       # Register a trigger with enabled: false
       {:ok, :uat1} =
         Eclipse.Triggers.register(%Eclipse.Trigger{
@@ -1470,7 +1455,7 @@ defmodule Eclipse.TriggersTest do
       refute_receive {:trigger_match, :uat1, _, _, _}, 50
     end
 
-    test "UAT-2: length-N chain disabled BEFORE first match → no cursor written" do
+    test "length-N chain disabled BEFORE first match → no cursor written" do
       # Register a 2-step chain with enabled: false
       {:ok, :uat2} =
         Eclipse.Triggers.register_chain(%Eclipse.Chain{
@@ -1497,7 +1482,7 @@ defmodule Eclipse.TriggersTest do
       assert :ets.match(:eclipse_chain_cursors, {{:_, self(), :uat2}, :_, :_, :_, :_, :_}) == []
     end
 
-    test "UAT-3: length-N chain disabled MID-CHAIN (cursor in flight) → cursor advances and chain completes" do
+    test "length-N chain disabled MID-CHAIN (cursor in flight) → cursor advances and chain completes" do
       # Register a 2-step chain, enabled: true
       {:ok, :uat3} =
         Eclipse.Triggers.register_chain(%Eclipse.Chain{
@@ -1525,7 +1510,7 @@ defmodule Eclipse.TriggersTest do
       # Now disable the chain (mid-flight)
       assert :ok = Eclipse.Triggers.disable(:uat3)
 
-      # Send the terminator step — D-08: in-flight cursor runs to completion
+      # Send the terminator step — in-flight cursor runs to completion
       seg2 = Eclipse.Segment.line("uat3_step2", "uat3_step2")
       TriggerDispatcher.process(seg2, nil)
 
@@ -1537,7 +1522,7 @@ defmodule Eclipse.TriggersTest do
       assert :ets.match(:eclipse_chain_cursors, {{:_, self(), :uat3}, :_, :_, :_, :_, :_}) == []
     end
 
-    test "UAT-4: enable_all / disable_all from plugin's own context flips all 5 rows; other plugins untouched" do
+    test "enable_all / disable_all from plugin's own context flips all 5 rows; other plugins untouched" do
       parent = self()
 
       # Register 1 trigger owned by another process (must stay untouched)
@@ -1635,7 +1620,7 @@ defmodule Eclipse.TriggersTest do
       send(other_pid, :die)
     end
 
-    test "UAT-5: cross-plugin disable(id, other_owner_pid) flips only that owner's row" do
+    test "cross-plugin disable(id, other_owner_pid) flips only that owner's row" do
       parent = self()
 
       # Register the SAME id under owner_a (separate process)
@@ -1676,7 +1661,7 @@ defmodule Eclipse.TriggersTest do
       send(owner_a, :die)
     end
 
-    test "UAT-6: gag_once on length-1 :none-effect trigger → gag applied + handler fires + ETS reverts; second segment passes through" do
+    test "gag_once on length-1 :none-effect trigger → gag applied + handler fires + ETS reverts; second segment passes through" do
       {:ok, :uat6} =
         Eclipse.Triggers.register(%Eclipse.Trigger{
           id: :uat6,
@@ -1710,7 +1695,7 @@ defmodule Eclipse.TriggersTest do
       assert Map.get(row2, :original_effect) == nil
     end
 
-    test "UAT-7: replace_once with literal AND with closure form — each applied once then reverted" do
+    test "replace_once with literal AND with closure form — each applied once then reverted" do
       seg_text = "uat7_line"
       seg = Eclipse.Segment.line(seg_text, seg_text)
 
@@ -1765,7 +1750,7 @@ defmodule Eclipse.TriggersTest do
       assert out_b2.raw_text == seg_text
     end
 
-    test "UAT-8: gag_once over a :replace-declared trigger stashes {:replace, fn} and restores it (not :none)" do
+    test "gag_once over a :replace-declared trigger stashes {:replace, fn} and restores it (not :none)" do
       replace_fn = fn _captures, s -> s.raw_text end
 
       {:ok, :uat8} =
@@ -1797,12 +1782,10 @@ defmodule Eclipse.TriggersTest do
       assert Map.get(reverted, :original_effect) == nil
     end
 
-    test "UAT-9: compile-time rejection of declarative :gag_once at both surfaces (positional + spec-opt)" do
-      # IN-03 fix: replace the symmetric-alternation regex with two
-      # independent substring assertions for clarity. The previous regex
-      # accepted degenerate orderings; this form fails loudly if EITHER
-      # the keyword OR the corrective API pointer is missing from the
-      # error message.
+    test "compile-time rejection of declarative :gag_once at both surfaces (positional + spec-opt)" do
+      # Two independent substring assertions (rather than a symmetric-alternation
+      # regex): this form fails loudly if EITHER the keyword OR the corrective
+      # API pointer is missing from the error message.
 
       # Positional flag surface: oc_match SPEC, :gag_once
       err1 =
@@ -1840,11 +1823,11 @@ defmodule Eclipse.TriggersTest do
       :code.delete(Eclipse.TestPlugin.UAT9GagOnceSpecOpt)
     end
 
-    # UAT-10 through UAT-12 — cross-AI review Finding #2 (06.2-REVIEWS.md):
-    # declarative oc_match + gag_once path (D-15), imperative register_chain
-    # length-1 one-shot path, and D-08 orthogonality via imperative chain path.
+    # The next three tests cover: the declarative oc_match + gag_once path, the
+    # imperative register_chain length-1 one-shot path, and enable/effect
+    # orthogonality via an imperative chain path.
 
-    test "UAT-10: declarative length-1 chain (oc_match) + gag_once via runtime API → marker armed + reverts via chain-runner path" do
+    test "declarative length-1 chain (oc_match) + gag_once via runtime API → marker armed + reverts via chain-runner path" do
       alias Eclipse.TestPlugin.UAT10GagOnceDeclarative
 
       # Compile a test plugin with a length-1 oc_match declaration.
@@ -1871,7 +1854,7 @@ defmodule Eclipse.TriggersTest do
       assert Map.get(marker_before, :effect) == :none
       assert Map.get(marker_before, :original_effect) == nil
 
-      # Arm via the runtime API (D-15: targets length-1 chain markers)
+      # Arm via the runtime API (targets length-1 chain markers)
       assert :ok = Eclipse.Triggers.gag_once(:on_trigger_uat10, owner)
 
       [{_, armed}] =
@@ -1902,9 +1885,9 @@ defmodule Eclipse.TriggersTest do
       :code.delete(Eclipse.TestPlugin.UAT10GagOnceDeclarative)
     end
 
-    test "UAT-11: imperative register_chain length-1 + one-shot effect → end-to-end revert via chain-runner path" do
+    test "imperative register_chain length-1 + one-shot effect → end-to-end revert via chain-runner path" do
       # register_chain with step_count: 1 and effect: :gag_once is permitted
-      # (Plan 04 Task 1's validate_chain_effect/1 length-1 acceptance)
+      # (validate_chain_effect/1 length-1 acceptance)
       assert {:ok, :uat11_imp} =
                Eclipse.Triggers.register_chain(%Eclipse.Chain{
                  id: :uat11_imp,
@@ -1938,7 +1921,7 @@ defmodule Eclipse.TriggersTest do
       assert Map.get(reverted_marker, :effect) == :none
       assert Map.get(reverted_marker, :original_effect) == nil
 
-      # D-18 invariant: chain skeleton in :eclipse_chain_skeletons is NOT touched
+      # Invariant: chain skeleton in :eclipse_chain_skeletons is NOT touched
       # — skeleton still has effect: :gag_once (registration-time effect)
       [{_, skeleton}] = :ets.lookup(:eclipse_chain_skeletons, {self(), :uat11_imp})
       assert skeleton.effect == :gag_once
@@ -1948,8 +1931,8 @@ defmodule Eclipse.TriggersTest do
       refute Eclipse.Segment.gagged?(out2)
     end
 
-    test "UAT-12: D-08 orthogonality via imperative chain-marker path — disable does NOT consume pending one-shot" do
-      # Register length-1 chain with effect: :gag_once (imperative path, as in UAT-11)
+    test "enable/effect orthogonality via imperative chain-marker path — disable does NOT consume pending one-shot" do
+      # Register length-1 chain with effect: :gag_once (imperative path)
       assert {:ok, :uat12_imp} =
                Eclipse.Triggers.register_chain(%Eclipse.Chain{
                  id: :uat12_imp,
@@ -1963,7 +1946,7 @@ defmodule Eclipse.TriggersTest do
                  notify: self()
                })
 
-      # Disable the chain (D-08: enabled and effect are independent axes)
+      # Disable the chain (enabled and effect are independent axes)
       assert :ok = Eclipse.Triggers.disable(:uat12_imp)
 
       [{_, disabled_marker}] = :ets.lookup(:eclipse_triggers_server_line, {self(), :uat12_imp})
@@ -1972,7 +1955,7 @@ defmodule Eclipse.TriggersTest do
 
       seg = Eclipse.Segment.line("uat12_line", "uat12_line")
 
-      # Send matching segment while disabled — gated at apply_trigger per Plan 03
+      # Send matching segment while disabled — gated at apply_trigger
       out_disabled = TriggerDispatcher.process(seg, nil)
       refute Eclipse.Segment.gagged?(out_disabled)
       refute_receive {:trigger_match, :uat12_imp, _, _, _}, 50

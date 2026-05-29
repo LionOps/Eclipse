@@ -4,46 +4,41 @@ defmodule Eclipse.LineBuffer do
 
   Two modes are selected via the `:source` field on the struct:
 
-    * `:server` (default) — preserves Phase 5.2 behavior:
+    * `:server` (default) — server-direction line splitting:
       - splits accumulated text on `\\r\\n` ONLY
       - strips ANSI from `stripped_text` (preserves in `raw_text`)
       - emits segments with `terminator: nil` (callers fall back to
         `\\r\\n` in `Eclipse.Segment.encode/1`)
       - `flush_as_prompt/1` emits `%Eclipse.Segment{type: :prompt}`
         when IAC GA / IAC EOR is observed by the caller
-    * `:client` (Phase 6 D-06) — client-direction line splitting:
-      - splits on `\\n` OR `\\r\\n` (per Pitfall 7 — Mudlet sends `\\n`,
-        some clients send `\\r\\n`); the matched terminator is captured
+    * `:client` — client-direction line splitting:
+      - splits on `\\n` OR `\\r\\n` (Mudlet sends `\\n`, some clients send
+        `\\r\\n`); the matched terminator is captured
       - skips ANSI stripping (clients do not send ANSI); `stripped_text`
         is set equal to `raw_text`
       - emits segments with `:terminator` set to the captured bytes
-        (`"\\n"` or `"\\r\\n"`) per D-07, so the proxy can re-emit the
-        client's exact terminator to the MUD via `Segment.encode/1`
+        (`"\\n"` or `"\\r\\n"`), so the proxy can re-emit the client's exact
+        terminator to the MUD via `Segment.encode/1`
       - `flush_as_prompt/1` is server-direction only and raises
         `ArgumentError` if called on a client-mode buffer; client-direction
-        prompts are out of scope for Phase 6 (clients don't emit IAC GA /
-        IAC EOR)
+        prompts are out of scope (clients don't emit IAC GA / IAC EOR)
 
-  Decisions implemented here:
-    D-03 (Phase 5.2): Both raw_text and stripped_text are populated at emit
-          time. Trigger matching uses stripped_text; client output uses
-          raw_text.
-    D-16/D-17 (Phase 5.2 Plan 02): emit %Eclipse.Segment{} as the unified
-          line/prompt representation. flags is MapSet.new(); header/body
-          are nil for line/prompt segments.
-    D-06 (Phase 6): single bidirectional `Eclipse.LineBuffer` carries a
-          `:source` field rather than introducing a separate
-          `Eclipse.ClientLineBuffer` module. Avoids two near-duplicate
-          modules and keeps the Plan 06 wiring identical for both
-          directions.
-    D-07 (Phase 6): client-direction segments populate
-          `Eclipse.Segment.terminator` with the matched bytes so
-          `Segment.encode/1` round-trips the terminator back to the MUD
-          verbatim. Server-direction segments leave `terminator: nil`.
-    Pitfall 7 (RESEARCH): client-direction split uses `Regex.run(~r/\\r?\\n/,
-          text, return: :index)` to capture both terminator position AND
-          its byte length; binary slicing isolates the data, terminator,
-          and remainder without re-allocating intermediate strings.
+  Design notes:
+    * Both raw_text and stripped_text are populated at emit time. Trigger
+      matching uses stripped_text; client output uses raw_text.
+    * Segments are emitted as `%Eclipse.Segment{}`, the unified line/prompt
+      representation. flags is MapSet.new(); header/body are nil for
+      line/prompt segments.
+    * A single bidirectional `Eclipse.LineBuffer` carries a `:source` field
+      rather than a separate `Eclipse.ClientLineBuffer` module. This avoids two
+      near-duplicate modules and keeps the wiring identical for both directions.
+    * Client-direction segments populate `Eclipse.Segment.terminator` with the
+      matched bytes so `Segment.encode/1` round-trips the terminator back to the
+      MUD verbatim. Server-direction segments leave `terminator: nil`.
+    * The client-direction split uses `Regex.run(~r/\\r?\\n/, text,
+      return: :index)` to capture both terminator position AND its byte length;
+      binary slicing isolates the data, terminator, and remainder without
+      re-allocating intermediate strings.
 
   ANSI scope (server mode): `~r/\\e\\[[0-9;]*m/` matches SGR codes
   (color/bold/reset). Broader cursor/erase codes are also stripped per the
@@ -58,7 +53,7 @@ defmodule Eclipse.LineBuffer do
 
   require Logger
 
-  # T-02-03-02: Maximum line buffer size before truncation.
+  # Maximum line buffer size before truncation.
   # A peer that sends no terminator for extended periods would grow state.buf
   # without bound. Cap at 64KB. Real MUD lines and client commands are <256
   # bytes; 64KB is a generous safe limit. When exceeded, the OLDEST bytes are
@@ -77,13 +72,12 @@ defmodule Eclipse.LineBuffer do
           dropped_bytes: non_neg_integer()
         }
 
-  # WR-09: `dropped_bytes` accumulates total bytes truncated by the
-  # @max_buf_bytes overflow guard since construction. Each truncation
-  # event also emits a Logger.warning so a peer dripping data above the
-  # cap without a terminator is visible (the previous code only warned
-  # when a SINGLE feed exceeded the cap; a slow drip past 64KB went
-  # silent because the comparison was on the combined-text size, which
-  # is held at 65_535 once truncated).
+  # `dropped_bytes` accumulates total bytes truncated by the @max_buf_bytes
+  # overflow guard since construction. Each truncation event also emits a
+  # Logger.warning so a peer dripping data above the cap without a terminator is
+  # visible — a slow drip past 64KB must surface in the cumulative count because
+  # the per-feed comparison is on the combined-text size, which holds at 65_535
+  # once truncated.
   defstruct buf: <<>>, source: :server, dropped_bytes: 0
 
   @doc """
@@ -92,7 +86,7 @@ defmodule Eclipse.LineBuffer do
   Server-mode: emits zero or more `%Eclipse.Segment{type: :line}` structs for
   each complete `\\r\\n`-terminated line. Partial lines are held in `state.buf`.
 
-  Client-mode (D-06): emits zero or more `%Eclipse.Segment{type: :line,
+  Client-mode: emits zero or more `%Eclipse.Segment{type: :line,
   source: :client, terminator: ...}` structs for each complete `\\n`-or-`\\r\\n`
   terminated command. Partial commands are held in `state.buf`.
   """
@@ -112,13 +106,13 @@ defmodule Eclipse.LineBuffer do
   `{:command, :eor, nil}`.
 
   Server-direction only — raises `ArgumentError` if invoked on a client-mode
-  buffer. Client-direction prompts are out of scope for Phase 6 (clients do
-  not emit IAC GA / IAC EOR).
+  buffer. Client-direction prompts are out of scope (clients do not emit
+  IAC GA / IAC EOR).
   """
   def flush_as_prompt(%__MODULE__{source: :client}) do
     raise ArgumentError,
           "Eclipse.LineBuffer.flush_as_prompt/1 is server-direction only; " <>
-            "client-direction prompts are out of scope for Phase 6"
+            "client-direction prompts are out of scope"
   end
 
   def flush_as_prompt(%__MODULE__{buf: ""} = state), do: {state, []}
@@ -128,16 +122,15 @@ defmodule Eclipse.LineBuffer do
     {%{state | buf: ""}, [seg]}
   end
 
-  # -- Server-mode emitter (preserves 5.2 behavior verbatim) --
+  # -- Server-mode emitter: \r\n-only splitting + ANSI strip --
 
   defp emit_lines_server(state, text, acc) do
     case String.split(text, "\r\n", parts: 2) do
       [rest] ->
         # No complete line yet — hold remainder in buffer.
-        # T-02-03-02: Guard against unbounded buffer growth.
-        # If the buffer exceeds 64KB with no \r\n, keep only the last
-        # @max_buf_bytes bytes. This drops the oldest content, preserving the
-        # most recent context.
+        # Guard against unbounded buffer growth: if the buffer exceeds 64KB with
+        # no \r\n, keep only the last @max_buf_bytes bytes. This drops the oldest
+        # content, preserving the most recent context.
         if byte_size(rest) > @max_buf_bytes do
           dropped = byte_size(rest) - @max_buf_bytes
           new_total = state.dropped_bytes + dropped
@@ -168,21 +161,21 @@ defmodule Eclipse.LineBuffer do
     end
   end
 
-  # -- Client-mode emitter (Phase 6 D-06 / Pitfall 7) --
+  # -- Client-mode emitter --
 
   defp emit_lines_client(state, text, acc) do
-    # D-06 / Pitfall 7: split on either `\n` or `\r\n` and capture the matched
-    # terminator bytes via :index so we can binary_part out the data, the
-    # terminator, and the remainder without intermediate string allocation.
+    # Split on either `\n` or `\r\n` and capture the matched terminator bytes
+    # via :index so we can binary_part out the data, the terminator, and the
+    # remainder without intermediate string allocation.
     case Regex.run(~r/\r?\n/, text, return: :index) do
       nil ->
         # No terminator yet — hold remainder in buffer with overflow guard.
-        # Mirror server-mode @max_buf_bytes behavior: drop the OLDEST bytes
-        # if buffer exceeds 64KB. WR-09: track cumulative dropped bytes on
-        # the struct so a peer dripping data above the cap is visible across
-        # successive truncations (the per-feed warning fires each time the
-        # combined text is over the cap, but a slow drip pattern needs the
-        # cumulative count to surface in observability).
+        # Mirror server-mode @max_buf_bytes behavior: drop the OLDEST bytes if
+        # the buffer exceeds 64KB. Track cumulative dropped bytes on the struct
+        # so a peer dripping data above the cap is visible across successive
+        # truncations (the per-feed warning fires each time the combined text is
+        # over the cap, but a slow drip pattern needs the cumulative count to
+        # surface in observability).
         if byte_size(text) > @max_buf_bytes do
           dropped = byte_size(text) - @max_buf_bytes
           new_total = state.dropped_bytes + dropped
@@ -208,8 +201,8 @@ defmodule Eclipse.LineBuffer do
   end
 
   # Client-direction: no ANSI strip (clients don't send ANSI) — stripped_text
-  # equals raw_text. Terminator captured per D-07 lets Segment.encode/1
-  # re-emit the bytes verbatim to the MUD.
+  # equals raw_text. The captured terminator lets Segment.encode/1 re-emit the
+  # bytes verbatim to the MUD.
   defp make_client_segment(raw_text, terminator)
        when is_binary(raw_text) and is_binary(terminator) do
     %Eclipse.Segment{

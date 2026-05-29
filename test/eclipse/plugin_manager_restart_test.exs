@@ -1,15 +1,15 @@
 defmodule Eclipse.PluginManagerRestartTest do
   @moduledoc """
-  Phase 05.3 CR-02 regression — when Eclipse.PluginSupervisor :transient-restarts
-  a crashed plugin, Eclipse.PluginManager must rediscover the new pid via
+  Regression — when Eclipse.PluginSupervisor :transient-restarts a crashed
+  plugin, Eclipse.PluginManager must rediscover the new pid via
   Eclipse.PluginRegistry.lookup/2 and mark the plugin :running again.
 
-  On the unfixed code the manager monitors only the original pid and leaves
+  A manager that monitors only the original pid leaves
   state.plugins[module].status = :crashed forever. The plugin reappears in
   Registry.lookup but middleware_chain/1 filters by :running and silently
   drops it.
 
-  On the Plan 02-fixed code both assertions pass: the plugin status returns to
+  Both assertions pin the correct behavior: the plugin status returns to
   :running and the manager has re-monitored the new pid.
   """
   use ExUnit.Case, async: false
@@ -30,7 +30,7 @@ defmodule Eclipse.PluginManagerRestartTest do
     :ok
   end
 
-  test "CR-02: PluginManager rediscovers a :transient-restarted plugin and marks it :running" do
+  test "PluginManager rediscovers a :transient-restarted plugin and marks it :running" do
     :ok = Eclipse.PluginManager.load([Crasher])
 
     [{original_pid, _}] = Registry.lookup(Eclipse.PluginRegistry, Crasher)
@@ -59,8 +59,7 @@ defmodule Eclipse.PluginManagerRestartTest do
     assert Process.alive?(new_pid)
 
     # The deliverable assertion: PluginManager has rediscovered the new pid
-    # and updated state.plugins[Crasher].status. On the unfixed code this
-    # is :crashed; on the Plan 02-fixed code it is :running.
+    # and updated state.plugins[Crasher].status to :running.
     #
     # Poll rather than read once — PluginManager's rediscovery runs on a
     # deferred `:check_plugin` timer (1ms initial delay, up to 20 × 5ms
@@ -77,9 +76,9 @@ defmodule Eclipse.PluginManagerRestartTest do
 
     assert status == :running,
            "expected :running after :transient restart; got " <>
-             "#{inspect(Eclipse.PluginManager.list()[Crasher])} (CR-02: " <>
-             "PluginManager monitors only the original pid and never " <>
-             "re-monitors the supervisor's restart)"
+             "#{inspect(Eclipse.PluginManager.list()[Crasher])} (a manager " <>
+             "that monitors only the original pid never re-monitors the " <>
+             "supervisor's restart)"
   end
 
   # Poll a 0-arg fn at 10ms intervals up to ~1.5s; return the first non-nil

@@ -59,7 +59,7 @@ defmodule Eclipse.ProxyIntegrationTest do
     client_socket: client_socket,
     server_socket: server_socket
   } do
-    # Phase 2: proxy routes server bytes through TelnetParser. Random bytes containing
+    # Step 2: proxy routes server bytes through TelnetParser. Random bytes containing
     # 0xFF (IAC) are interpreted as telnet commands, not forwarded verbatim — this is
     # correct behaviour. Use printable ASCII to verify large payloads pass through intact.
     data = String.duplicate("abcdefghijklmnopqrstuvwxyz0123456789\r\n", 1_638)

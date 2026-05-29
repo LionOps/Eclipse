@@ -1,10 +1,9 @@
 defmodule Eclipse.SegmentTest do
   @moduledoc """
-  Phase 05.2 unit tests for **Req. 3** — `%Eclipse.Segment{}` struct.
+  Unit tests for **Req. 3** — `%Eclipse.Segment{}` struct.
 
   Covers the constructors (`line/2`, `prompt/2`, `gmcp/2`), the `gagged?/1`
-  predicate, and the `encode/1` round-trip helper, per CONTEXT.md decisions
-  D-16, D-17, D-18, D-19.
+  predicate, and the `encode/1` round-trip helper.
   """
   use ExUnit.Case, async: true
   @moduletag :segment
@@ -101,7 +100,7 @@ defmodule Eclipse.SegmentTest do
       assert Eclipse.Segment.encode(seg) == "hello world\r\n"
     end
 
-    test ":prompt returns raw_text verbatim (caller appends IAC GA/EOR per Pitfall 9)" do
+    test ":prompt returns raw_text verbatim (caller appends IAC GA/EOR)" do
       seg = Eclipse.Segment.prompt("5000h, 5000m", "5000h, 5000m")
       assert Eclipse.Segment.encode(seg) == "5000h, 5000m"
     end
@@ -135,7 +134,7 @@ defmodule Eclipse.SegmentTest do
     end
   end
 
-  describe ":terminator field (Phase 6 D-07)" do
+  describe ":terminator field" do
     test "default is nil — constructed via line/3" do
       seg = Eclipse.Segment.line("kk", "kk")
       assert seg.terminator == nil
@@ -153,7 +152,7 @@ defmodule Eclipse.SegmentTest do
       assert seg.terminator == nil
     end
 
-    test "encode/1 :line with nil terminator falls back to \\r\\n (5.2 behavior preserved)" do
+    test "encode/1 :line with nil terminator falls back to \\r\\n" do
       seg = %Eclipse.Segment{
         type: :line,
         source: :server,
@@ -192,7 +191,7 @@ defmodule Eclipse.SegmentTest do
       assert Eclipse.Segment.encode(seg) == "kk\r\n"
     end
 
-    test "encode/1 :prompt ignores terminator field (terminator is :line-only per D-07)" do
+    test "encode/1 :prompt ignores terminator field (terminator is :line-only)" do
       seg = %Eclipse.Segment{
         type: :prompt,
         source: :server,
@@ -212,7 +211,7 @@ defmodule Eclipse.SegmentTest do
     end
   end
 
-  describe "ME-04 — escape_iac/1 (RFC 855 §3 subneg IAC doubling)" do
+  describe "escape_iac/1 (RFC 855 §3 subneg IAC doubling)" do
     test "passes through bytes that don't include 0xFF" do
       assert Eclipse.Segment.escape_iac("hello world") == "hello world"
     end

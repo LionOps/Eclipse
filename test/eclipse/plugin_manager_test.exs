@@ -54,7 +54,7 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # PLG-01: Basic load and list
+  # Basic load and list
   # ---------------------------------------------------------------------------
 
   @tag :plg01
@@ -78,7 +78,7 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # PLG-03: Stop and Unload
+  # Stop and Unload
   # ---------------------------------------------------------------------------
 
   @tag :plg03
@@ -122,7 +122,7 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # PLG-10: Dependency ordering
+  # Dependency ordering
   # ---------------------------------------------------------------------------
 
   @tag :plg10
@@ -173,7 +173,7 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # PLG-02: Crash isolation
+  # Crash isolation
   # ---------------------------------------------------------------------------
 
   @tag :plg02
@@ -205,13 +205,13 @@ defmodule Eclipse.PluginManagerTest do
   # ---------------------------------------------------------------------------
 
   test "plugin that crashes and is restarted by supervisor shows :running in list/0" do
-    # Phase 05.3 CR-02 fix: PluginManager re-monitors the new pid after a
-    # :transient restart and keeps state.plugins[module].status == :running.
+    # PluginManager re-monitors the new pid after a :transient restart and
+    # keeps state.plugins[module].status == :running.
     #
     # Test env uses plugin_supervisor_max_restarts: 100 (config/config.exs), so
     # a plugin crashing multiple times is always restarted within max_restarts.
-    # The pre-fix code left status :crashed; the fixed code returns :running.
-    # (The dedicated regression test for CR-02 lives in plugin_manager_restart_test.exs.)
+    # (The dedicated regression test for this lives in
+    # plugin_manager_restart_test.exs.)
     :ok = Eclipse.PluginManager.load([Crasher])
 
     # Crash it 3 times; after each crash the supervisor restarts it.
@@ -247,7 +247,7 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   # ---------------------------------------------------------------------------
-  # End-to-end lifecycle: full supervision tree integration (Plan 03)
+  # End-to-end lifecycle: full supervision tree integration
   # ---------------------------------------------------------------------------
 
   describe "end-to-end lifecycle" do
@@ -306,7 +306,7 @@ defmodule Eclipse.PluginManagerTest do
   end
 
   @tag :plg03
-  test "ETS-TRANSFER for a stale tid is handled cleanly (D-11 narrowed rescue)" do
+  test "ETS-TRANSFER for a stale tid is handled cleanly (narrowed rescue)" do
     # Simulate a heir-transfer where the sync :drop_inherited_table path has
     # already deleted the table. The ETS-TRANSFER handler must rescue
     # ArgumentError and continue without crashing the manager.
@@ -391,10 +391,9 @@ defmodule Eclipse.PluginManagerTest do
 
   # ---------------------------------------------------------------------------
   # middleware_chain/1 — sorted [{module, table_or_nil}] for the requested
-  # direction. Phase 05.2 Plan 06 (D-20) added this discovery API replacing
-  # the prior per-direction tier list. Phase 05.2 Plan 08: this describe
-  # block exercises the new chain-discovery API end-to-end through the live
-  # PluginManager + supervised Eclipse.Middleware.TriggerDispatcher.
+  # direction. This describe block exercises the chain-discovery API
+  # end-to-end through the live PluginManager + supervised
+  # Eclipse.Middleware.TriggerDispatcher.
   # ---------------------------------------------------------------------------
 
   describe "middleware_chain/1" do
@@ -413,11 +412,10 @@ defmodule Eclipse.PluginManagerTest do
              end)
     end
 
-    test "returns the always-on TriggerDispatcher for :client when no middleware loaded (Phase 6 Plan 04A — D-04 bidirectional)" do
-      # Plan 04A made TriggerDispatcher bidirectional (direction: [:server, :client])
-      # so it now appears in BOTH chains automatically. The client chain is no
-      # longer empty when no plugin-loaded middleware exist — it contains the
-      # dispatcher as its single entry.
+    test "returns the always-on TriggerDispatcher for :client when no middleware loaded (bidirectional)" do
+      # TriggerDispatcher is bidirectional (direction: [:server, :client]) so it
+      # appears in BOTH chains automatically. The client chain contains the
+      # dispatcher as its single entry when no plugin-loaded middleware exist.
       chain = Eclipse.PluginManager.middleware_chain(:client)
 
       assert Enum.any?(chain, fn {mod, _table} ->
@@ -468,7 +466,7 @@ defmodule Eclipse.PluginManagerTest do
     end
 
     test "broadcasts {:chain_changed, :server} on middleware load" do
-      # Subscribe to the PubSub topic the Plan 06 broadcast uses.
+      # Subscribe to the PubSub topic the broadcast uses.
       Registry.register(Eclipse.PluginRegistry, :middleware_chain_changed, nil)
 
       :ok = Eclipse.PluginManager.load([MiddlewareFlagger])

@@ -1,12 +1,11 @@
 defmodule Eclipse.Middleware do
   @moduledoc """
-  Behaviour and `use` macro for middleware plugins (Phase 05.2 — Req. 4).
+  Behaviour and `use` macro for middleware plugins (Req. 4).
 
-  Per CONTEXT.md D-01 + D-07: middleware plugins are first-class plugins with a
-  distinct contract from reactive plugins. The in-path `process/2` is a pure
-  function — no GenServer hop on the hot path. The middleware's GenServer
-  (started via the same plugin lifecycle as reactive plugins) exists only for
-  rule mutations and lifecycle.
+  Middleware plugins are first-class plugins with a distinct contract from
+  reactive plugins. The in-path `process/2` is a pure function — no GenServer
+  hop on the hot path. The middleware's GenServer (started via the same plugin
+  lifecycle as reactive plugins) exists only for rule mutations and lifecycle.
 
   `process/2` signature: `process(segment, ets_table) :: segment` — pure.
   The chain runner (`Eclipse.Middleware.Chain.run/2`) wraps each call in
@@ -20,15 +19,14 @@ defmodule Eclipse.Middleware do
     * `:priority`  — optional integer, defaults to `100` (lower = earlier)
     * `:deps`      — optional list of dependency modules, defaults to `[]`
 
-  ## Default `__eclipse_table__/0` (REVIEW REVISION — gemini Suggestion 1)
+  ## Default `__eclipse_table__/0`
 
   The macro injects a default `__eclipse_table__/0` returning `nil` so middleware
   that don't own ETS (e.g. a future Logger middleware) compose cleanly with
   `Eclipse.PluginManager.middleware_chain/1`'s `nil`-tolerant table-resolution
-  helper landing in Plan 06. Middleware that DO own ETS (e.g. the
-  `Eclipse.Middleware.TriggerDispatcher` landing in Plan 05) override
-  `__eclipse_table__/0` to return their table atom — `__eclipse_table__/0` is
-  in the `defoverridable` list.
+  helper. Middleware that DO own ETS (e.g. `Eclipse.Middleware.TriggerDispatcher`)
+  override `__eclipse_table__/0` to return their table atom — `__eclipse_table__/0`
+  is in the `defoverridable` list.
 
   ## Example
 
@@ -85,13 +83,13 @@ defmodule Eclipse.Middleware do
         }
       end
 
-      # REVIEW REVISION (gemini Suggestion 1): default __eclipse_table__/0 -> nil.
-      # Middleware that own ETS (e.g. TriggerDispatcher) override this; middleware
-      # that don't (e.g. future Logger) inherit nil. PluginManager.middleware_chain/1
-      # in Plan 06 has a nil-tolerant table-resolution helper that handles both.
-      # Note: __eclipse_table__/0 is NOT a callback in the Eclipse.Middleware
-      # behaviour — it is an injected accessor function with a defoverridable
-      # default. Do NOT add `@impl Eclipse.Middleware` to overrides.
+      # Default __eclipse_table__/0 -> nil. Middleware that own ETS (e.g.
+      # TriggerDispatcher) override this; middleware that don't (e.g. a future
+      # Logger) inherit nil. PluginManager.middleware_chain/1 has a nil-tolerant
+      # table-resolution helper that handles both. Note: __eclipse_table__/0 is
+      # NOT a callback in the Eclipse.Middleware behaviour — it is an injected
+      # accessor function with a defoverridable default. Do NOT add
+      # `@impl Eclipse.Middleware` to overrides.
       def __eclipse_table__, do: nil
 
       def start_link(opts) do

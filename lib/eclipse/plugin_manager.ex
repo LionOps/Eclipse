@@ -12,16 +12,15 @@ defmodule Eclipse.PluginManager do
       %{
         plugins: %{module => %{status: :running | :stopped | :crashed, opts: keyword()}},
         monitors: %{reference => module},  # reverse map: monitor ref -> module atom
-        dispatcher_monitor: reference() | nil,  # monitor ref for Eclipse.Middleware.TriggerDispatcher (D-06)
-        dispatcher_retries: non_neg_integer()  # retry counter for :check_dispatcher poll loop (CR-02)
+        dispatcher_monitor: reference() | nil,  # monitor ref for Eclipse.Middleware.TriggerDispatcher
+        dispatcher_retries: non_neg_integer()  # retry counter for the :check_dispatcher poll loop
       }
 
-  Phase 5/5.1 cached per-direction tier lists in PluginManager state; Phase 5.2
-  Plan 06 removed that cache. The middleware chain is now computed on-demand
-  via `middleware_chain/1` (Plan 06, D-20) and ConnectionHandlers cache it
-  locally per connection. Chain rebuilds are broadcast via `Registry.dispatch/3`
-  on `Eclipse.PluginRegistry` key `:middleware_chain_changed` so every cached
-  subscriber refreshes on the next message.
+  The middleware chain is computed on-demand via `middleware_chain/1` and
+  ConnectionHandlers cache it locally per connection. Chain rebuilds are
+  broadcast via `Registry.dispatch/3` on `Eclipse.PluginRegistry` key
+  `:middleware_chain_changed` so every cached subscriber refreshes on the next
+  message.
 
   ## Plugin status lifecycle
 
@@ -31,20 +30,6 @@ defmodule Eclipse.PluginManager do
 
   When DynamicSupervisor exhausts max_restarts, the plugin process stays :crashed
   in PluginManager state — signaling to operators that manual intervention is needed.
-
-  ## Removed APIs (Phase 5.2 Plan 06 — Req. 1, Req. 2, D-05, D-06, D-17)
-
-  The following pipeline-era + lifecycle surface was removed:
-
-    * Connection lifecycle notify hooks (D-05/D-06 — deferred to Phase 7
-      PubSub lifecycle redesign)
-    * Client-command dispatch + the historical text-prefix proxy command path
-      (Req. 2, SEED-001 — replaced by an outbound-GMCP command surface in
-      Phase 6 STR-07)
-    * Standalone GMCP dispatch (D-17 — GMCP unifies into the Segment flow
-      through the middleware chain via `Eclipse.Middleware.TriggerDispatcher`)
-    * Per-direction sorted plugin lists (replaced by `middleware_chain/1` +
-      `broadcast_chain_changed/1`)
   """
 
   use GenServer
@@ -79,7 +64,7 @@ defmodule Eclipse.PluginManager do
   end
 
   @doc """
-  Start a previously loaded (but stopped) plugin by module name.
+  Start a loaded-but-stopped plugin by module name.
   Returns `{:error, :not_loaded}` if the plugin was never loaded.
   """
   def start(module) do
@@ -114,24 +99,23 @@ defmodule Eclipse.PluginManager do
   `{module, ets_table_or_nil}` tuples sorted by `__eclipse_middleware__().priority`
   (ascending — lower runs first).
 
-  Per CONTEXT.md D-07: middleware modules expose `__eclipse_middleware__/0`
-  metadata and (optionally) `__eclipse_table__/0`. Reactive plugins
-  (those that don't `use Eclipse.Middleware`) are NOT included — they receive
-  trigger matches via `send/2` from `Eclipse.Middleware.TriggerDispatcher`,
-  not by sitting in the chain.
+  Middleware modules expose `__eclipse_middleware__/0` metadata and
+  (optionally) `__eclipse_table__/0`. Reactive plugins (those that don't
+  `use Eclipse.Middleware`) are NOT included — they receive trigger matches via
+  `send/2` from `Eclipse.Middleware.TriggerDispatcher`, not by sitting in the
+  chain.
 
-  REVIEW REVISION (Plan 03 + Plan 05 cross-plan composition): every module that
-  uses `use Eclipse.Middleware` has `__eclipse_table__/0` (default `nil`,
-  defoverridable). Middleware that own ETS (e.g. `Eclipse.Middleware.TriggerDispatcher`)
-  override and return their table atom; middleware that don't (e.g. a future
-  Logger middleware) inherit `nil`. The `middleware_table/1` helper handles
-  both cases — `nil` is passed through to `process(seg, nil)`; an atom is
-  resolved via `:ets.whereis/1` and returned as the atom (or `nil` if the
-  table doesn't yet exist).
+  Every module that uses `use Eclipse.Middleware` has `__eclipse_table__/0`
+  (default `nil`, defoverridable). Middleware that own ETS (e.g.
+  `Eclipse.Middleware.TriggerDispatcher`) override and return their table atom;
+  middleware that don't (e.g. a future Logger middleware) inherit `nil`. The
+  `middleware_table/1` helper handles both cases — `nil` is passed through to
+  `process(seg, nil)`; an atom is resolved via `:ets.whereis/1` and returned as
+  the atom (or `nil` if the table doesn't yet exist).
 
-  Phase 5.2 (D-20). Called from `Eclipse.ConnectionHandler.init/1` once per
-  direction per connection; the result is cached in handler state and refreshed
-  on `{:chain_changed, _direction}` PubSub messages.
+  Called from `Eclipse.ConnectionHandler.init/1` once per direction per
+  connection; the result is cached in handler state and refreshed on
+  `{:chain_changed, _direction}` PubSub messages.
   """
   @spec middleware_chain(:server | :client) :: [{module(), :ets.tid() | atom() | nil}]
   def middleware_chain(direction) when direction in [:server, :client] do
@@ -144,7 +128,7 @@ defmodule Eclipse.PluginManager do
 
   @impl GenServer
   def init(_opts) do
-    # Phase 05.3 D-05 (WR-02) — rediscover live plugins from Eclipse.PluginRegistry.
+    # Rediscover live plugins from Eclipse.PluginRegistry.
     #
     # Eclipse.PluginManager runs under :one_for_one supervision; if it crashes
     # and restarts, the plugin processes under Eclipse.PluginSupervisor stay
@@ -153,13 +137,13 @@ defmodule Eclipse.PluginManager do
     # ConnectionHandlers cache forever. Rediscover from the Registry so post-
     # crash recovery preserves the chain.
     #
-    # Eclipse.PluginRegistry is a :duplicate Registry (plugin.ex:241) but we
-    # only register one entry per module from plugin init/1, so the result is
-    # de-facto unique. Match-spec returns [{module, pid}, ...].
-    # Phase 05.3 CR-02 fix — :dispatcher_retries belongs in the documented
-    # state shape. Adding it here ensures every handle_* callback receives a
-    # state map with a known contract; the Map.get/3 default in
-    # handle_info(:check_dispatcher, _) is replaced with direct field access.
+    # Eclipse.PluginRegistry is a :duplicate Registry but we only register one
+    # entry per module from plugin init/1, so the result is de-facto unique.
+    # Match-spec returns [{module, pid}, ...].
+    # :dispatcher_retries is part of the documented state shape so every
+    # handle_* callback receives a state map with a known contract — direct
+    # field access in handle_info(:check_dispatcher, _) replaces a Map.get/3
+    # default.
     initial_state = %{plugins: %{}, monitors: %{}, dispatcher_monitor: nil, dispatcher_retries: 0}
 
     state =
@@ -177,12 +161,12 @@ defmodule Eclipse.PluginManager do
             if is_pid(pid) and Process.alive?(pid) do
               ref = Process.monitor(pid)
 
-              # NOTE (IN-04 known limitation): opts are not preserved across
-              # PluginManager restart. PluginRegistry stores the module atom,
-              # not the opts, so re-adopted plugins receive opts: [] here.
-              # If stop/1 + start/1 is later called, the caller must re-supply
-              # opts explicitly. In production, load/2 always provides opts at
-              # startup; crash-recovery opts-loss is an accepted trade-off.
+              # Known limitation: opts are not preserved across PluginManager
+              # restart. PluginRegistry stores the module atom, not the opts, so
+              # re-adopted plugins receive opts: [] here. If stop/1 + start/1 is
+              # later called, the caller must re-supply opts explicitly. In
+              # production, load/2 always provides opts at startup; crash-recovery
+              # opts-loss is an accepted trade-off.
               %{
                 acc
                 | plugins: Map.put(acc.plugins, module, %{status: :running, opts: []}),
@@ -194,14 +178,15 @@ defmodule Eclipse.PluginManager do
           end)
       end
 
-    # Phase 05.3 D-06 (WR-03) — monitor Eclipse.Middleware.TriggerDispatcher.
+    # Monitor Eclipse.Middleware.TriggerDispatcher.
     #
     # The dispatcher is supervised under Eclipse.Application directly (not
     # via PluginSupervisor), so PluginManager doesn't see it through the
     # plugin lifecycle. Monitor it explicitly: on :DOWN we broadcast a chain-
     # changed event so ConnectionHandlers refresh their cached chains. On
     # post-restart re-emergence (handled in handle_info(:check_dispatcher, _))
-    # we re-monitor and broadcast again — D-07 mandates BOTH broadcasts.
+    # we re-monitor and broadcast again — BOTH broadcasts are required so
+    # handlers evict the dead dispatcher and then re-adopt the restarted one.
     state = monitor_trigger_dispatcher(state)
 
     # Re-broadcast :chain_changed for both directions if we rediscovered any
@@ -217,10 +202,10 @@ defmodule Eclipse.PluginManager do
     {:ok, state}
   end
 
-  # D-06 helper — Process.whereis + Process.monitor for the singleton dispatcher.
-  # Returns the state with state.dispatcher_monitor set (or nil if the dispatcher
-  # is not yet alive). Tolerates the bootstrap window where Eclipse.Application
-  # is still starting children: a :check_dispatcher message is scheduled to retry.
+  # Process.whereis + Process.monitor for the singleton dispatcher. Returns the
+  # state with state.dispatcher_monitor set (or nil if the dispatcher is not yet
+  # alive). Tolerates the bootstrap window where Eclipse.Application is still
+  # starting children: a :check_dispatcher message is scheduled to retry.
   defp monitor_trigger_dispatcher(state) do
     case Process.whereis(Eclipse.Middleware.TriggerDispatcher) do
       nil ->
@@ -332,13 +317,13 @@ defmodule Eclipse.PluginManager do
       _entry ->
         Eclipse.PluginSupervisor.stop_plugin(module)
 
-        # WR-01 fix: proactively remove the monitor ref so the incoming
-        # :DOWN (reason=:shutdown) does not fire a second broadcast_chain_changed.
-        # Without this, the :DOWN handler at line ~435 re-processes the stop,
-        # sets status :stopped again (idempotent), and fires a spurious
-        # broadcast — doubling chain-rebuild PubSub traffic on every clean stop.
-        # The ref stays valid until the process exits; demonitor is not needed
-        # because the :DOWN will simply hit the {nil, _monitors} no-op branch.
+        # Proactively remove the monitor ref so the incoming :DOWN
+        # (reason=:shutdown) does not fire a second broadcast_chain_changed.
+        # Without this, the :DOWN handler re-processes the stop, sets status
+        # :stopped again (idempotent), and fires a spurious broadcast — doubling
+        # chain-rebuild PubSub traffic on every clean stop. The ref stays valid
+        # until the process exits; demonitor is not needed because the :DOWN will
+        # simply hit the {nil, _monitors} no-op branch.
         new_monitors =
           state.monitors
           |> Enum.reject(fn {_ref, mod} -> mod == module end)
@@ -372,8 +357,8 @@ defmodule Eclipse.PluginManager do
     {:reply, state.plugins, state}
   end
 
-  # Phase 05.3 D-08 (CR-03 sync heir coordination) — the dispatcher calls this
-  # from its handle_continue(:create_tables, _) when restarting after a crash.
+  # Synchronous heir coordination — the dispatcher calls this from its
+  # handle_continue(:create_tables, _) when restarting after a crash.
   # PluginManager IS the heir of the trigger tables (per
   # trigger_dispatcher.ex's [{:heir, pm, nil} | base] opts). The :"ETS-TRANSFER"
   # handler is ASYNCHRONOUS — the message lands in PluginManager's mailbox
@@ -387,7 +372,7 @@ defmodule Eclipse.PluginManager do
   # requires the calling process to be the owner of a public table).
   @impl GenServer
   def handle_call({:drop_inherited_table, name}, _from, state) when is_atom(name) do
-    # Phase 6.2 ownership guard — see :ETS-TRANSFER handler comment. Even on
+    # Ownership guard — see :ETS-TRANSFER handler comment. Even on
     # this synchronous path, the table may belong to a freshly-started plugin
     # (e.g. the caller raced with another start that already recreated it).
     # Only delete when PluginManager is the owner.
@@ -421,21 +406,21 @@ defmodule Eclipse.PluginManager do
       |> Enum.sort_by(&middleware_priority/1)
       |> Enum.map(fn mod -> {mod, middleware_table(mod)} end)
 
-    # Plan 05 supervises Eclipse.Middleware.TriggerDispatcher under
+    # Eclipse.Middleware.TriggerDispatcher is supervised under
     # Eclipse.Application — it is NOT loaded via PluginManager. Inject it into
-    # the server-direction chain at its declared priority so the chain runner
-    # picks it up. The dispatcher's process/2 ignores its `table` argument and
-    # reads all three source-bucket tables via Eclipse.Triggers.all_for_source/1.
+    # the chain at its declared priority so the chain runner picks it up. The
+    # dispatcher's process/2 ignores its `table` argument and reads all three
+    # source-bucket tables via Eclipse.Triggers.all_for_source/1.
     chain
     |> maybe_add_trigger_dispatcher(direction)
     |> Enum.sort_by(fn {mod, _table} -> middleware_priority(mod) end)
     |> then(&{:reply, &1, state})
   end
 
-  # Phase 05.3 D-06 (WR-03) — dispatcher :DOWN branch.
+  # Dispatcher :DOWN branch.
   # Eclipse.Middleware.TriggerDispatcher is supervised under Eclipse.Application
   # and not via PluginSupervisor; we monitor it directly in init/1. On :DOWN we
-  # broadcast :chain_changed for BOTH directions (D-07: NOT coalesced) so
+  # broadcast :chain_changed for BOTH directions (NOT coalesced) so
   # ConnectionHandlers refresh and recompute the chain WITHOUT the dispatcher.
   # A :check_dispatcher message is scheduled so we re-monitor when the
   # supervisor restarts the dispatcher.
@@ -443,7 +428,7 @@ defmodule Eclipse.PluginManager do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{dispatcher_monitor: ref} = state) do
     Logger.warning(
       "Eclipse.PluginManager: TriggerDispatcher went down — broadcasting :chain_changed " <>
-        "for both directions (D-06 / WR-03)"
+        "for both directions"
     )
 
     broadcast_chain_changed(:server)
@@ -458,7 +443,7 @@ defmodule Eclipse.PluginManager do
     {:noreply, %{state | dispatcher_monitor: nil}}
   end
 
-  # Phase 05.3 D-03 (CR-02) — re-monitor a :transient-restarted plugin.
+  # Re-monitor a :transient-restarted plugin.
   @impl GenServer
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.monitors, ref) do
@@ -467,11 +452,11 @@ defmodule Eclipse.PluginManager do
         {:noreply, state}
 
       {module, monitors_after_pop} ->
-        # Phase 05.3 D-03 — check whether the supervisor has already restarted
-        # the plugin with a new pid. PluginSupervisor.start_plugin/2 uses
-        # :sys.get_state(pid) to wait for handle_continue+init to complete
-        # before returning, so by the time we receive :DOWN the new pid is
-        # already registered in Eclipse.PluginRegistry (D-04 trust ordering).
+        # Check whether the supervisor has already restarted the plugin with a
+        # new pid. PluginSupervisor.start_plugin/2 uses :sys.get_state(pid) to
+        # wait for handle_continue+init to complete before returning, so by the
+        # time we receive :DOWN the new pid is already registered in
+        # Eclipse.PluginRegistry.
         case Registry.lookup(Eclipse.PluginRegistry, module) do
           [{new_pid, _value} | _] when is_pid(new_pid) ->
             # Supervisor restart succeeded — re-monitor the new pid; status
@@ -502,7 +487,8 @@ defmodule Eclipse.PluginManager do
             # For crashes (reason not in [:normal, :shutdown]), schedule a short
             # retry to distinguish case 1 from case 2 — the new pid registers
             # within a few milliseconds of the supervisor restart.
-            # For clean exits, the plugin stopped intentionally; mark :stopped now.
+            # For clean exits, the plugin stopped intentionally; mark :stopped
+            # now.
             if reason in [:normal, :shutdown] do
               Logger.debug(
                 "Eclipse.PluginManager: plugin #{inspect(module)} stopped (#{inspect(reason)})"
@@ -531,11 +517,10 @@ defmodule Eclipse.PluginManager do
     end
   end
 
-  # Phase 05.3 D-03 follow-up — re-check after crash when Registry.lookup
-  # returned [] at :DOWN time (supervisor restart was in progress).
-  # Retries up to 20 times at 5ms intervals (~100ms total) to handle the race
-  # between the BEAM delivering :DOWN and the DynamicSupervisor completing its
-  # automatic :transient restart.
+  # Re-check after crash when Registry.lookup returned [] at :DOWN time
+  # (supervisor restart was in progress). Retries up to 20 times at 5ms
+  # intervals (~100ms total) to handle the race between the BEAM delivering
+  # :DOWN and the DynamicSupervisor completing its automatic :transient restart.
   @impl GenServer
   def handle_info({:check_plugin, module, retries}, state) do
     case Registry.lookup(Eclipse.PluginRegistry, module) do
@@ -565,13 +550,13 @@ defmodule Eclipse.PluginManager do
 
       [] ->
         # Exhausted retries — supervisor likely exhausted max_restarts.
-        # WR-02 fix: broadcast :chain_changed here so ConnectionHandlers evict
-        # the crashed plugin from their cached chains. Without this broadcast,
-        # handlers whose cache was last set with the plugin :running continue
-        # calling process/2 on a module whose process is dead. The :crashed
-        # status was set at :DOWN receipt but that path intentionally deferred
-        # the broadcast, expecting check_plugin to succeed quickly (D-04).
-        # When the retry loop exhausts, we must fire the broadcast explicitly.
+        # Broadcast :chain_changed here so ConnectionHandlers evict the crashed
+        # plugin from their cached chains. Without this broadcast, handlers whose
+        # cache was last set with the plugin :running continue calling process/2
+        # on a module whose process is dead. The :crashed status was set at
+        # :DOWN receipt but that path deferred the broadcast, expecting
+        # check_plugin to succeed quickly. When the retry loop exhausts, we must
+        # fire the broadcast explicitly.
         Logger.warning(
           "Eclipse.PluginManager: plugin #{inspect(module)} crashed and did not " <>
             "restart after #{retries + 1} attempts (supervisor exhausted max_restarts)"
@@ -582,19 +567,17 @@ defmodule Eclipse.PluginManager do
     end
   end
 
-  # Phase 05.3 D-06 — re-monitor poll for TriggerDispatcher.
+  # Re-monitor poll for TriggerDispatcher.
   # Triggered by Process.send_after from init/1 or the dispatcher :DOWN clause.
   # When the dispatcher's pid becomes non-nil we re-monitor and broadcast
-  # :chain_changed for both directions (D-07: SECOND broadcast — :DOWN was
-  # the first; this is the post-restart recovery announcement).
+  # :chain_changed for both directions (the SECOND broadcast — :DOWN was the
+  # first; this is the post-restart recovery announcement).
   @impl GenServer
   def handle_info(:check_dispatcher, state) do
     case Process.whereis(Eclipse.Middleware.TriggerDispatcher) do
       nil ->
         # Still down. Try again shortly. Cap retries via the :dispatcher_retries
         # counter to avoid runaway loops if the dispatcher exhausted max_restarts.
-        # CR-02: :dispatcher_retries is now in the documented state shape so
-        # direct field access replaces Map.get/3 with a default.
         retries = state.dispatcher_retries
 
         if retries < 50 do
@@ -615,7 +598,7 @@ defmodule Eclipse.PluginManager do
 
         Logger.debug(
           "Eclipse.PluginManager: TriggerDispatcher re-monitored after restart " <>
-            "(D-06 / WR-03) — broadcasting :chain_changed (post-restart recovery)"
+            "broadcasting :chain_changed (post-restart recovery)"
         )
 
         broadcast_chain_changed(:server)
@@ -627,21 +610,19 @@ defmodule Eclipse.PluginManager do
 
   @impl GenServer
   def handle_info({:"ETS-TRANSFER", table, _from_pid, _heir_data}, state) do
-    # Phase 05.2 Plan 05 + REVIEW REVISION (Concern #2): the trigger registry
-    # stores triggers in three source-bucketed named tables —
-    # `:eclipse_triggers_line`, `:eclipse_triggers_prompt`,
-    # `:eclipse_triggers_gmcp`. When `Eclipse.Middleware.TriggerDispatcher`
-    # crashes, those tables heir-transfer here. Per Pitfall 3 recommendation
-    # (b), we delete-and-let-plugins-re-emit:
-    #   * Declarative `@trigger`s re-register on plugin restart (Req. 8 —
-    #     `__eclipse_register_triggers__/0` is invoked from plugin init/1).
-    #   * Imperative triggers are LOST (gemini Concern, LOW — documented as
-    #     load-bearing constraint in Eclipse.Triggers.@moduledoc per
-    #     REVIEW REVISION).
+    # The trigger registry stores triggers in source-bucketed named tables
+    # (e.g. `:eclipse_triggers_line`, `:eclipse_triggers_prompt`,
+    # `:eclipse_triggers_gmcp`). When `Eclipse.Middleware.TriggerDispatcher`
+    # crashes, those tables heir-transfer here. We delete-and-let-plugins-re-emit:
+    #   * Declarative chain decorators (`oc_match`) re-register on plugin
+    #     restart (Req. 8 — `__eclipse_register_chains__/0` is invoked from
+    #     plugin init/1).
+    #   * Imperative triggers are LOST (documented as a load-bearing constraint
+    #     in Eclipse.Triggers.@moduledoc).
     # Same delete behavior for any other inherited tables (e.g. crashed plugin
     # ETS state) — the dispatcher / plugin will recreate on restart.
     #
-    # Phase 6.2 fix — ownership guard. For named public tables, `:ets.delete(tid)`
+    # Ownership guard. For named public tables, `:ets.delete(tid)`
     # operates by name from ANY process (named-table delete is not owner-gated).
     # If this :ETS-TRANSFER was queued while PluginManager was busy AND the
     # original table got deleted by a different path AND a fresh plugin start
@@ -678,7 +659,8 @@ defmodule Eclipse.PluginManager do
   # ---------------------------------------------------------------------------
 
   # Build topological load order using :digraph / :digraph_utils.
-  # ALWAYS calls :digraph.delete/1 in `after` to prevent ETS table leaks (T-03-05).
+  # ALWAYS calls :digraph.delete/1 in `after` to prevent ETS table leaks
+  # (:digraph owns ETS tables internally).
   defp build_load_order(plugin_specs) do
     g = :digraph.new()
 
@@ -687,7 +669,7 @@ defmodule Eclipse.PluginManager do
       add_edges_and_sort(g, plugin_specs)
     after
       # CRITICAL: always delete the digraph — it owns ETS tables.
-      # Leaking them across repeated load/1 calls exhausts ETS capacity (Pitfall 5).
+      # Leaking them across repeated load/1 calls exhausts ETS capacity.
       :digraph.delete(g)
     end
   end
@@ -771,7 +753,7 @@ defmodule Eclipse.PluginManager do
   end
 
   # ---------------------------------------------------------------------------
-  # Middleware chain composition (Plan 06 — D-20)
+  # Middleware chain composition
   # ---------------------------------------------------------------------------
 
   defp middleware_for_direction?(mod, direction) do
@@ -791,38 +773,32 @@ defmodule Eclipse.PluginManager do
     end
   end
 
-  # REVIEW REVISION (Plan 03 gemini Suggestion 1) — composes with the default
-  # `__eclipse_table__/0 -> nil` injected by `use Eclipse.Middleware`. The
-  # `function_exported?` guard always succeeds for any module that used
-  # `use Eclipse.Middleware`, AND the case-clause `_ -> nil` handles both:
+  # Reads the module's :__eclipse_table__/0 export (injected by `use Eclipse.Middleware`).
+  # The case-clause `_ -> nil` handles both:
   #   * the macro's default `nil` (middleware that don't own ETS)
   #   * an atom whose ETS table doesn't yet exist (`:ets.whereis/1` returns
   #     `:undefined`)
-  # Plan 05's `Eclipse.Middleware.TriggerDispatcher` overrides this to return
+  # Eclipse.Middleware.TriggerDispatcher overrides this to return
   # `:eclipse_triggers_line` (its canonical "primary" bucket) — resolved via
   # `:ets.whereis/1` to confirm the table is alive.
   defp middleware_table(mod) do
-    if function_exported?(mod, :__eclipse_table__, 0) do
-      case mod.__eclipse_table__() do
-        atom when is_atom(atom) and not is_nil(atom) ->
-          case :ets.whereis(atom) do
-            :undefined -> nil
-            _tid -> atom
-          end
+    case mod.__eclipse_table__() do
+      atom when is_atom(atom) and not is_nil(atom) ->
+        case :ets.whereis(atom) do
+          :undefined -> nil
+          _tid -> atom
+        end
 
-        _ ->
-          # nil from Plan 03's default OR any non-atom return.
-          nil
-      end
-    else
-      nil
+      _ ->
+        # nil from the default OR any non-atom return.
+        nil
     end
   end
 
-  # Plan 05's TriggerDispatcher is supervised under Eclipse.Application directly,
-  # not loaded via PluginManager. It is therefore not in `state.plugins`. Inject
-  # it into the appropriate direction chain when alive — process/2 will sort
-  # itself into the right slot via its declared priority.
+  # The TriggerDispatcher is supervised under Eclipse.Application directly, not
+  # loaded via PluginManager. It is therefore not in `state.plugins`. Inject it
+  # into the appropriate direction chain when alive — process/2 will sort itself
+  # into the right slot via its declared priority.
   defp maybe_add_trigger_dispatcher(chain, direction) do
     cond do
       not function_exported?(Eclipse.Middleware.TriggerDispatcher, :__eclipse_middleware__, 0) ->
@@ -847,14 +823,13 @@ defmodule Eclipse.PluginManager do
   end
 
   # ---------------------------------------------------------------------------
-  # Chain-rebuild PubSub broadcast (Plan 06 — D-20)
+  # Chain-rebuild PubSub broadcast
   # ---------------------------------------------------------------------------
 
-  # Per RESEARCH.md "Code Examples — Registry-based PubSub" + D-20 — broadcast
-  # `{:chain_changed, direction}` to every subscriber on the well-known
-  # `Eclipse.PluginRegistry` key `:middleware_chain_changed`. Subscribers are
-  # `Eclipse.ConnectionHandler` processes that registered at init/1 to refresh
-  # their cached middleware chains.
+  # Broadcast `{:chain_changed, direction}` to every subscriber on the
+  # well-known `Eclipse.PluginRegistry` key `:middleware_chain_changed`.
+  # Subscribers are `Eclipse.ConnectionHandler` processes that registered at
+  # init/1 to refresh their cached middleware chains.
   defp broadcast_chain_changed(direction) when direction in [:server, :client] do
     Registry.dispatch(Eclipse.PluginRegistry, :middleware_chain_changed, fn entries ->
       for {pid, _} <- entries, do: send(pid, {:chain_changed, direction})
