@@ -216,6 +216,31 @@ defmodule Eclipse.Plugin do
       dispatcher's closure with no need for connection identity.
     * `__eclipse_register_chains__/0` — calls
       `Eclipse.Triggers.register_chain/1` for each declared chain.
+    * `__eclipse_register_subscriptions__/0` — calls
+      `Eclipse.Events.subscribe/1` for each declarative `oc_subscribe(:topic)`
+      decorator. Called by `init/1` so subscriptions re-register on every
+      plugin start. Per-topic dispatch lands as
+      `handle_info({:eclipse_event, :topic, payload}, state)` clauses
+      injected by `__before_compile__/1`; they dispatch via `apply/3` to
+      the def immediately below the decorator (paired by line scan —
+      strict pairing: raises a kind-specific CompileError if the closest
+      def below is `defp`/`defmacro`/`defmacrop` instead of plain `def`).
+
+  ## Wildcard subscriber footgun
+
+  A catch-all `def handle_info({:eclipse_event, _, _}, state)` clause
+  written by a plugin author SHADOWS every per-topic clause that
+  `oc_subscribe(:topic)` injects later in the module. The wildcard
+  subscriber pattern absorbs every event regardless of topic, including
+  the framework `:eclipse_*` lifecycle topics — author clauses match
+  before macro-injected clauses (author-clauses-first invariant), so if a
+  wildcard is declared in the same module as an `oc_subscribe` decorator
+  the injected per-topic clause for that topic never fires. Subscribe to
+  specific topics, not the envelope wildcard. Framework `:eclipse_*`
+  topics are publicly observable by design; observe them by name
+  (`oc_subscribe(:eclipse_plugin_crashed)` in an Eclipse.* module, or
+  `Eclipse.Events.subscribe(:eclipse_*)` imperatively from any module),
+  not via wildcard absorption.
   """
 
   # ---------------------------------------------------------------------------
@@ -697,6 +722,101 @@ defmodule Eclipse.Plugin do
           "The only legal form is `oc_on_cancelled do CLAUSES end`."
   end
 
+  # -------- oc_subscribe --------
+
+  @doc """
+  Declarative subscription decorator. Stacks above a `def NAME(payload, state)`
+  to subscribe the plugin GenServer to `:topic` and route every
+  `{:eclipse_event, :topic, payload}` envelope into the def below.
+
+  ## Usage
+
+      oc_subscribe(:vitals_changed)
+      def on_vitals(payload, state) do
+        {:ok, %{state | hp: payload.hp}}
+      end
+
+  ## Topic shape
+
+  `topic` MUST be a literal atom. Strings, integers, and runtime expressions
+  raise `CompileError` at compile time (no `String.to_atom/1` on user input —
+  atoms are author-declared compile-time literals).
+
+  ## Reserved `:eclipse_*` prefix
+
+  Only modules under the `Eclipse.*` namespace may declaratively subscribe to
+  `:eclipse_*` topics. Plugin authors writing `oc_subscribe(:eclipse_prompt)`
+  in e.g. `MyApp.Combat.Foo` get a `CompileError`. The check inspects
+  `__CALLER__.module` and rejects when its `"Elixir.Eclipse."` string prefix
+  is absent. Imperative `Eclipse.Events.subscribe(:eclipse_*)` from any
+  module is still permitted — the seven framework lifecycle topics are
+  publicly observable by design; the macro-level rejection prevents
+  accidental clobbering, not legitimate observation.
+
+  ## Handler arity
+
+  Handlers are arity-2 — `def on_event(payload, state)`. The framework
+  wraps each in a `handle_info({:eclipse_event, :topic, payload}, state)`
+  clause that dispatches via `apply/3` and unwraps `{:ok, new_state}`
+  (or accepts a bare `state` map for terse handlers).
+
+  ## Restart semantics
+
+  Declarative `oc_subscribe` subscriptions re-register on every plugin init
+  (mirrors `oc_match` chain re-registration). Imperative
+  `Eclipse.Events.subscribe/1` calls do NOT survive plugin restart — the
+  fresh GenServer pid never re-runs the imperative call. Plugins that
+  start a subscription at runtime are responsible for re-subscribing
+  themselves in `eclipse_init/1` if they need durability.
+  """
+  # Reserved-prefix CompileError: framework-vs-author distinction is
+  # module-name-prefix based — `Atom.to_string(__CALLER__.module)` starts
+  # with `"Elixir.Eclipse."` for any module in the Eclipse.* namespace.
+  defmacro oc_subscribe(topic) when is_atom(topic) do
+    caller_module = __CALLER__.module
+
+    reserved? =
+      topic |> Atom.to_string() |> String.starts_with?("eclipse_") and
+        not (caller_module |> Atom.to_string() |> String.starts_with?("Elixir.Eclipse."))
+
+    if reserved? do
+      raise CompileError,
+        file: __CALLER__.file,
+        line: __CALLER__.line,
+        description:
+          "oc_subscribe(#{inspect(topic)}): reserved framework prefix; only modules under Eclipse.* " <>
+            "may subscribe declaratively to :eclipse_* topics. " <>
+            "Use Eclipse.Events.subscribe/1 imperatively if cross-plugin observation of " <>
+            "framework events is intended."
+    else
+      emit_decorator(:eclipse_subscriptions, topic, [], __CALLER__.line)
+    end
+  end
+
+  # Arity-1 catch-all for non-atom literal arguments (strings, numbers,
+  # runtime expressions). The atom-guard above lets legal calls through;
+  # this clause catches everything else and surfaces a friendly error
+  # pointing at the required shape.
+  defmacro oc_subscribe(other) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description: "oc_subscribe/1 expects a literal atom topic; got #{Macro.to_string(other)}"
+  end
+
+  # Arity-2 catch-all — `oc_subscribe :topic, :flag` typos. No arity-2
+  # form is supported declaratively; the runtime imperative API takes any
+  # additional metadata callers might want. Mirrors the cancel_on/2
+  # friendly-catch-all idiom.
+  defmacro oc_subscribe(_arg1, _arg2) do
+    raise CompileError,
+      file: __CALLER__.file,
+      line: __CALLER__.line,
+      description:
+        "oc_subscribe/2 is not supported; use oc_subscribe(:topic) for declarative subscribe " <>
+          "or Eclipse.Events.subscribe(:topic) imperatively"
+  end
+
   @doc """
   Declare a module-level fallback cancellation handler for all length-N chains in
   the module that lack per-def `oc_on_cancelled` coverage for a given reason.
@@ -1118,7 +1238,12 @@ defmodule Eclipse.Plugin do
           oc_on_cancelled: 3,
           oc_on_cancelled_default: 1,
           oc_on_cancelled_default: 2,
-          oc_on_cancelled_default: 3
+          oc_on_cancelled_default: 3,
+          # oc_subscribe declarative subscription decorator. Arity 2 is
+          # importable so user typos hit the friendly CompileError stub
+          # ("oc_subscribe/2 is not supported") instead of "no such import".
+          oc_subscribe: 1,
+          oc_subscribe: 2
         ]
 
       @eclipse_name Keyword.get(unquote(opts), :name) || __MODULE__
@@ -1154,6 +1279,12 @@ defmodule Eclipse.Plugin do
       # entries (observable for the duplicate-block CompileError at
       # __before_compile__/1 time — a plain attribute would silently overwrite).
       Module.register_attribute(__MODULE__, :eclipse_on_cancelled_default, accumulate: true)
+      # oc_subscribe accumulator. Each entry has the shape
+      # `{topic_atom, [], decorator_line}` emitted by emit_decorator/4.
+      # The handler name is resolved at __before_compile__/1 time via the
+      # line-pairing scan (Module.get_definition/2 per candidate), NOT stored
+      # here; the macro cannot see the def below at expansion time.
+      Module.register_attribute(__MODULE__, :eclipse_subscriptions, accumulate: true)
       Module.register_attribute(__MODULE__, :pattern, accumulate: true)
       Module.register_attribute(__MODULE__, :eclipse_decorator_groups, accumulate: true)
 
@@ -1257,6 +1388,14 @@ defmodule Eclipse.Plugin do
             # Re-emit declarative chain registrations (Req. 8).
             if function_exported?(__MODULE__, :__eclipse_register_chains__, 0) do
               __MODULE__.__eclipse_register_chains__()
+            end
+
+            # Re-emit declarative oc_subscribe subscriptions. Mirrors the
+            # __eclipse_register_chains__/0 guard above; plugins with zero
+            # oc_subscribe decorators get zero-cost (the def is always
+            # emitted but its body is empty, so the call is a no-op).
+            if function_exported?(__MODULE__, :__eclipse_register_subscriptions__, 0) do
+              __MODULE__.__eclipse_register_subscriptions__()
             end
 
             {:ok, state}
@@ -1416,6 +1555,14 @@ defmodule Eclipse.Plugin do
     # __before_compile__ enforces this with a size-check below.
     raw_on_cancelled_default =
       Enum.reverse(Module.get_attribute(env.module, :eclipse_on_cancelled_default) || [])
+
+    # oc_subscribe per-decorator entries. Each entry has the shape
+    # `{topic_atom, [], decorator_line}` emitted by emit_decorator/4. The
+    # handler def name is resolved at __before_compile__/1 time via the
+    # line-pairing scan (Module.get_definition/2 per arity-2 candidate).
+    # See pair_subscriptions_with_handlers!/2 below.
+    raw_subscriptions =
+      Enum.reverse(Module.get_attribute(env.module, :eclipse_subscriptions) || [])
 
     # Reject two or more oc_on_cancelled_default blocks in the same module. Both
     # entries are preserved by the accumulate: true attribute, so we can cite the
@@ -1578,6 +1725,43 @@ defmodule Eclipse.Plugin do
       env
     )
 
+    # Line-pairing for oc_subscribe decorators. For each
+    # {topic, [], decorator_line} entry, find the arity-2 def whose line
+    # is the smallest one strictly greater than decorator_line and assert
+    # its kind is :def (strict pairing — non-:def candidates raise a
+    # kind-specific CompileError; the algorithm does NOT fall through to
+    # find a :def further below). Produces
+    # `subscription_pairs = [{topic, handler_name}, ...]`.
+    subscription_pairs = pair_subscriptions_with_handlers!(env, raw_subscriptions)
+
+    # Per-topic handle_info clauses dispatch to handler_name via apply/3.
+    # Handler return shapes accepted: {:ok, new_state}, {:noreply, new_state},
+    # or a bare new state map. Unexpected returns leave state unchanged.
+    per_topic_subscription_clauses =
+      Enum.map(subscription_pairs, fn {topic, handler_name} ->
+        quote do
+          def handle_info({:eclipse_event, unquote(topic), payload}, state) do
+            case apply(__MODULE__, unquote(handler_name), [payload, state]) do
+              {:ok, new_state} -> {:noreply, new_state}
+              {:noreply, new_state} -> {:noreply, new_state}
+              new_state when is_map(new_state) -> {:noreply, new_state}
+              _other -> {:noreply, state}
+            end
+          end
+        end
+      end)
+
+    # Body of __eclipse_register_subscriptions__/0: one Eclipse.Events.subscribe
+    # call per declared topic. Topics are author-declared compile-time atoms;
+    # the call runs inside the plugin GenServer's init/1 (under the plugin pid)
+    # so the subscription's owning process IS the plugin pid.
+    subscription_register_calls =
+      Enum.map(subscription_pairs, fn {topic, _handler_name} ->
+        quote do
+          Eclipse.Events.subscribe(unquote(topic))
+        end
+      end)
+
     # For each callback we inject, check whether the user's module body ALREADY
     # defined it. The `use GenServer` injection marks `handle_info/2` and
     # `handle_call/3` as overridable; whether a user def consumed that
@@ -1634,6 +1818,18 @@ defmodule Eclipse.Plugin do
       # already requires Logger elsewhere. No grep-then-decide branch.
       require Logger
 
+      # __eclipse_register_subscriptions__/0 — one Eclipse.Events.subscribe(:topic)
+      # call per declarative `oc_subscribe(:topic)` decorator. Called by the
+      # framework init/1 (below) so subscriptions re-register on every plugin
+      # start. Imperative Eclipse.Events.subscribe/1 callers from mid-life
+      # GenServer.call paths do NOT survive restart.
+      # Placed AFTER `require Logger` to honor the module-wide CLAUDE.md
+      # macro invariant; the call body itself does not depend on Logger.
+      def __eclipse_register_subscriptions__ do
+        unquote_splicing(subscription_register_calls)
+        :ok
+      end
+
       # Re-establish `defoverridable` ONLY when the user did NOT define the
       # callback. When the user did define it, our defs APPEND clauses
       # (source-order match: user clause first, our defaults after).
@@ -1679,6 +1875,16 @@ defmodule Eclipse.Plugin do
       # chain. Only emitted for length-N chains (length-1 is silently skipped).
       # Per-def coverage takes precedence; the default fills remaining gaps.
       unquote_splicing(module_default_on_cancelled_clauses)
+
+      # Per-topic oc_subscribe clauses: one handle_info head per
+      # {:eclipse_event, :topic, payload} envelope. Dispatches to the
+      # def paired with the decorator via the line-pairing scan (strict —
+      # non-:def candidates raise compile-time).
+      # Author wildcard `handle_info({:eclipse_event, _, _}, state)` clauses
+      # in the module body still match BEFORE these via the
+      # handle_info_overridable_ast source-order-append mechanism — see
+      # the @moduledoc wildcard subscriber paragraph for the footgun.
+      unquote_splicing(per_topic_subscription_clauses)
 
       # Req. 10 — default no-op for :chain_cancelled; author-defined clauses in
       # the module body match first.
@@ -2663,6 +2869,104 @@ defmodule Eclipse.Plugin do
             "duplicates with a user-facing message; this assertion only fires when " <>
             "the emitter's precedence logic between per-def and module-default heads " <>
             "drifts.)"
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # pair_subscriptions_with_handlers!/2 — line-pairing for oc_subscribe.
+  #
+  # Each entry in raw_subscriptions is `{topic, [], decorator_line}`. The
+  # handler def is identified by line position: the arity-2 def whose
+  # `:line` metadata is the smallest value strictly greater than
+  # decorator_line wins. Strict semantic: the smallest-line candidate IS
+  # the handler regardless of kind — if its kind is :defp / :defmacro /
+  # :defmacrop, raise a kind-specific CompileError instead of falling
+  # through to find a :def further below. This prevents silent helper-
+  # shadowing where `defp helper` immediately below the decorator gets
+  # skipped under a lenient mode and a `def on_topic` further below
+  # silently pairs without the author realizing.
+  #
+  # `Module.definitions_in/1` returns `[{name, arity}]` tuples WITHOUT
+  # line metadata; the line metadata comes from `Module.get_definition/2`
+  # which returns `{:v1, kind, meta, clauses}` where `meta[:line]` is the
+  # def-head line.
+  #
+  # Returns: `[{topic, handler_name}, ...]` for valid pairings, in
+  # decorator declaration order.
+  defp pair_subscriptions_with_handlers!(_env, []), do: []
+
+  defp pair_subscriptions_with_handlers!(env, raw_subscriptions) do
+    # Enumerate arity-2 candidates with their line + kind metadata.
+    candidates =
+      env.module
+      |> Module.definitions_in()
+      |> Enum.filter(fn {_name, arity} -> arity == 2 end)
+      |> Enum.map(fn {name, 2} ->
+        case Module.get_definition(env.module, {name, 2}) do
+          {:v1, kind, meta, _clauses} ->
+            {name, Keyword.get(meta, :line), kind}
+
+          _ ->
+            {name, nil, nil}
+        end
+      end)
+      |> Enum.reject(fn {_name, line, _kind} -> is_nil(line) end)
+
+    Enum.map(raw_subscriptions, fn {topic, _flags, decorator_line} ->
+      handler_name =
+        find_subscription_handler!(topic, decorator_line, candidates, env)
+
+      {topic, handler_name}
+    end)
+  end
+
+  # Find the smallest-line arity-2 candidate whose def_line > decorator_line.
+  # If none exists OR its kind is not :def, raise the kind-specific
+  # CompileError. Strict pairing per iter-5 user decision — see comment
+  # on pair_subscriptions_with_handlers!/2.
+  defp find_subscription_handler!(topic, decorator_line, candidates, env) do
+    below =
+      candidates
+      |> Enum.filter(fn {_name, def_line, _kind} -> def_line > decorator_line end)
+      |> Enum.sort_by(fn {_name, def_line, _kind} -> def_line end)
+
+    case below do
+      [] ->
+        raise CompileError,
+          file: env.file,
+          line: decorator_line,
+          description:
+            "oc_subscribe(#{inspect(topic)}) at line #{decorator_line} has no matching def " <>
+              "below — expected def NAME(payload, state)"
+
+      [{name, _def_line, :def} | _] ->
+        name
+
+      [{name, def_line, :defp} | _] ->
+        raise CompileError,
+          file: env.file,
+          line: decorator_line,
+          description:
+            "oc_subscribe(#{inspect(topic)}) at line #{decorator_line} found defp #{name}/2 " <>
+              "at line #{def_line} — but the framework dispatches via apply/3 which only " <>
+              "calls public functions. Change `defp #{name}` to `def #{name}` to make the " <>
+              "handler reachable."
+
+      [{name, def_line, kind} | _] when kind in [:defmacro, :defmacrop] ->
+        raise CompileError,
+          file: env.file,
+          line: decorator_line,
+          description:
+            "oc_subscribe(#{inspect(topic)}) at line #{decorator_line} found #{kind} " <>
+              "#{name}/2 at line #{def_line} — handler must be a plain def NAME(payload, state)"
+
+      [{name, def_line, kind} | _] ->
+        raise CompileError,
+          file: env.file,
+          line: decorator_line,
+          description:
+            "oc_subscribe(#{inspect(topic)}) at line #{decorator_line} found #{kind} " <>
+              "#{name}/2 at line #{def_line} — handler must be a plain def NAME(payload, state)"
     end
   end
 

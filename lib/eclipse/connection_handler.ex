@@ -162,6 +162,14 @@ defmodule Eclipse.ConnectionHandler do
             client_chain: client_chain
           }
 
+          # Lifecycle event: connection established. State is fully built and
+          # sockets are up; subscribers see a usable conn_pid. Process.whereis
+          # guard mirrors the chain-subscribe block above — tests don't always
+          # start PluginRegistry.
+          if Process.whereis(Eclipse.PluginRegistry) do
+            Eclipse.Events.publish(:eclipse_connection_up, %{conn_pid: self()})
+          end
+
           # Enter the GenServer loop manually.
           # Equivalent to GenServer.start_link returning {:ok, pid}.
           :gen_server.enter_loop(__MODULE__, [], state)
@@ -206,6 +214,37 @@ defmodule Eclipse.ConnectionHandler do
           process_server_events(events, state)
 
         client_bytes = run_chain_and_emit(segments, raw_passthrough_bytes, state.server_chain)
+
+        # Lifecycle event: publish AFTER the chain dispatch so subscribers
+        # observe settled state — prompt-flush of open chains has already
+        # fired any `{:trigger_match, ...}` notifies before subscribers see
+        # `:eclipse_prompt`. Server-only by construction: client-direction
+        # bytes never produce %Segment{type: :prompt} (LineBuffer.flush_as_prompt/1
+        # raises on :client buffers; process_client_events/2 never yields one).
+        #
+        # try/rescue defense-in-depth: the publish loop runs on the connection
+        # hot path BEFORE state.transport.send/2 below. send/2 itself cannot
+        # raise, but a future change adding work inside the Registry.dispatch
+        # fanout callback (Logger, telemetry) could. An uncaught exception
+        # here would kill the connection. Mirrors the CLAUDE.md invariant
+        # that hot-path stages must catch escaped exceptions.
+        if Process.whereis(Eclipse.PluginRegistry) do
+          try do
+            Enum.each(segments, fn
+              %Eclipse.Segment{type: :prompt} = seg ->
+                Eclipse.Events.publish(:eclipse_prompt, %{
+                  conn_pid: self(),
+                  prompt_text: seg.stripped_text || seg.raw_text
+                })
+
+              _other ->
+                :ok
+            end)
+          rescue
+            e ->
+              Logger.debug("Eclipse: :eclipse_prompt publish failed — #{inspect(e)}")
+          end
+        end
 
         with :ok <- send_if_nonempty(state.transport, state.server_socket, server_bytes),
              :ok <- send_if_nonempty(state.transport, state.client_socket, client_bytes) do
@@ -349,6 +388,14 @@ defmodule Eclipse.ConnectionHandler do
 
       _ ->
         :ok
+    end
+
+    # Lifecycle event: connection torn down. Subscribers see `reason` so they
+    # can distinguish clean disconnect from error. Process.whereis guard
+    # mirrors the init/1 site — keeps tests that synthesize states without
+    # PluginRegistry from crashing here.
+    if Process.whereis(Eclipse.PluginRegistry) do
+      Eclipse.Events.publish(:eclipse_connection_down, %{conn_pid: self(), reason: reason})
     end
 
     Logger.info("Eclipse: ConnectionHandler terminating — #{inspect(reason)}")

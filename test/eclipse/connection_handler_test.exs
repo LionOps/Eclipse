@@ -1709,4 +1709,247 @@ defmodule Eclipse.ConnectionHandlerTest do
       wait_until(fn -> Enum.any?(Eclipse.Triggers.list(), &(&1.id == id)) end)
     end
   end
+
+  # --------------------------------------------------------------------------
+  # :eclipse_prompt + :eclipse_connection_up/_down — lifecycle event emission
+  # from `lib/eclipse/connection_handler.ex`. Three publish call sites: one
+  # right before `:gen_server.enter_loop` (up), one in `terminate/2` (down),
+  # and one after `run_chain_and_emit/3` returns in the server-direction TCP
+  # `handle_info` (prompt — server-only by construction).
+  # --------------------------------------------------------------------------
+
+  describe ":eclipse_prompt — published after prompt-segment dispatch" do
+    setup do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, port} = :inet.port(listener)
+      {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+      {:ok, client_socket} = :gen_tcp.accept(listener, 1_000)
+      :gen_tcp.close(listener)
+
+      on_exit(fn ->
+        :gen_tcp.close(server_socket)
+        :gen_tcp.close(client_socket)
+        Eclipse.Events.unsubscribe(:eclipse_prompt)
+      end)
+
+      stub(Eclipse.MockTransport, :setopts, fn _socket, _opts -> :ok end)
+      stub(Eclipse.MockTransport, :send, fn _socket, _bytes -> :ok end)
+
+      base_state = %{
+        client_socket: client_socket,
+        server_socket: server_socket,
+        transport: Eclipse.MockTransport,
+        server_parser: %Eclipse.TelnetParser{},
+        client_parser: %Eclipse.TelnetParser{},
+        line_buffer: %Eclipse.LineBuffer{},
+        client_line_buffer: %Eclipse.LineBuffer{source: :client},
+        server_chain: [],
+        client_chain: []
+      }
+
+      %{state: base_state, server_socket: server_socket, client_socket: client_socket}
+    end
+
+    @tag :prompt_event
+    test "subscriber receives {:eclipse_event, :eclipse_prompt, %{conn_pid, prompt_text}} after a server prompt is dispatched",
+         %{state: state} do
+      Eclipse.Events.subscribe(:eclipse_prompt)
+      conn_pid = self()
+
+      # "HP:100" followed by IAC GA → LineBuffer flushes as a :prompt segment;
+      # the prompt-publish loop after run_chain_and_emit/3 fires the event.
+      prompt_text = "HP:100"
+      ga = <<255, 249>>
+
+      {:noreply, mid_state} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.server_socket, prompt_text},
+          state
+        )
+
+      {:noreply, _final_state} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, ga}, mid_state)
+
+      assert_receive {:eclipse_event, :eclipse_prompt,
+                      %{conn_pid: ^conn_pid, prompt_text: ^prompt_text}},
+                     100
+    end
+
+    @tag :prompt_event
+    test "client-direction TCP bytes do NOT publish :eclipse_prompt (server-only by construction)",
+         %{state: state} do
+      Eclipse.Events.subscribe(:eclipse_prompt)
+
+      # Client-direction bytes go through process_client_events/2 which never
+      # produces %Segment{type: :prompt}. The publish site lives only in the
+      # server-direction handle_info clause. End-to-end refute.
+      {:noreply, _} =
+        Eclipse.ConnectionHandler.handle_info(
+          {:tcp, state.client_socket, "kk\n"},
+          state
+        )
+
+      refute_receive {:eclipse_event, :eclipse_prompt, _}, 50
+    end
+  end
+
+  # Subscriber observes settled state — the prompt event fires only after
+  # open chains' prompt-flush handlers have run, so a subscriber sees the
+  # chain handler's `{:trigger_match, ...}` envelope ahead of the
+  # `:eclipse_event :eclipse_prompt` delivery.
+  describe ":eclipse_prompt — fires AFTER prompt-flush of open chains" do
+    setup do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false])
+      {:ok, port} = :inet.port(listener)
+      {:ok, server_socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false])
+      {:ok, client_socket} = :gen_tcp.accept(listener, 1_000)
+      :gen_tcp.close(listener)
+
+      on_exit(fn ->
+        :gen_tcp.close(server_socket)
+        :gen_tcp.close(client_socket)
+        Eclipse.Events.unsubscribe(:eclipse_prompt)
+      end)
+
+      stub(Eclipse.MockTransport, :setopts, fn _socket, _opts -> :ok end)
+      stub(Eclipse.MockTransport, :send, fn _socket, _bytes -> :ok end)
+
+      # Clean dispatcher state so the test's chain is the only registered chain.
+      Enum.each(
+        [
+          :eclipse_triggers_server_line,
+          :eclipse_triggers_server_prompt,
+          :eclipse_triggers_server_gmcp,
+          :eclipse_triggers_client_line,
+          :eclipse_triggers_client_prompt,
+          :eclipse_triggers_client_gmcp
+        ],
+        fn name ->
+          case :ets.whereis(name) do
+            :undefined -> :ok
+            _ -> :ets.delete_all_objects(name)
+          end
+        end
+      )
+
+      if Process.whereis(TriggerDispatcher) do
+        :sys.replace_state(TriggerDispatcher, fn s ->
+          Map.merge(s, %{monitors: %{}, owners_index: %{}})
+        end)
+      end
+
+      base_state = %{
+        client_socket: client_socket,
+        server_socket: server_socket,
+        transport: Eclipse.MockTransport,
+        server_parser: %Eclipse.TelnetParser{},
+        client_parser: %Eclipse.TelnetParser{},
+        line_buffer: %Eclipse.LineBuffer{},
+        client_line_buffer: %Eclipse.LineBuffer{source: :client},
+        server_chain: [{TriggerDispatcher, TriggerDispatcher.__eclipse_table__()}],
+        client_chain: []
+      }
+
+      %{state: base_state, server_socket: server_socket, client_socket: client_socket}
+    end
+
+    @tag :prompt_after_flush
+    test "chain handler with reset_on_prompt: true runs BEFORE :eclipse_prompt event delivery",
+         %{state: state} do
+      # Register a 3-step chain that has 2 accumulated frames when the prompt
+      # arrives. prompt-flush will fire {:trigger_match, ...} to self() BEFORE
+      # the publish loop fires {:eclipse_event, :eclipse_prompt, ...}.
+      chain = %Eclipse.Chain{
+        id: :pf_order,
+        owner: self(),
+        direction: :server,
+        steps: [
+          %{kind: :match, source: :line, pattern: ~r/^a$/, modifiers: %{}, step_name: :match_1},
+          %{kind: :then, source: :line, pattern: ~r/^b$/, modifiers: %{}, step_name: :then_1},
+          %{kind: :then, source: :line, pattern: ~r/^c$/, modifiers: %{}, step_name: :then_2}
+        ],
+        step_count: 3,
+        effect: :none,
+        reset_on_prompt: true,
+        handler_fn: :on_match,
+        notify: self()
+      }
+
+      {:ok, _} = Eclipse.Triggers.register_chain(chain)
+      Eclipse.Events.subscribe(:eclipse_prompt)
+
+      # Feed "a\r\n" then "b\r\n" — populates cursor at frame 2.
+      {:noreply, s1} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, "a\r\n"}, state)
+
+      {:noreply, s2} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, "b\r\n"}, s1)
+
+      # Feed prompt "HP:100" + IAC GA — flushes the cursor as a fire AND
+      # produces a :prompt segment that triggers the publish loop.
+      {:noreply, s3} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, "HP:100"}, s2)
+
+      {:noreply, _s4} =
+        Eclipse.ConnectionHandler.handle_info({:tcp, state.server_socket, <<255, 249>>}, s3)
+
+      # Mailbox order matters: assert_receive consumes in arrival order.
+      # The chain notify (sent BEFORE the publish loop in the IAC GA call)
+      # MUST arrive first.
+      assert_receive {:trigger_match, :pf_order, %Eclipse.MatchContext{frames: frames}, _seg,
+                      _conn_pid},
+                     200
+
+      assert length(frames) == 2
+
+      # Now the :eclipse_prompt envelope.
+      assert_receive {:eclipse_event, :eclipse_prompt, %{prompt_text: "HP:100"}}, 100
+    end
+  end
+
+  describe ":eclipse_connection_up / :eclipse_connection_down — emitted from init/terminate" do
+    @tag :connection_lifecycle
+    test "subscriber receives :eclipse_connection_up after init/1 completes",
+         %{server_listen_socket: server_listen_socket} do
+      Eclipse.Events.subscribe(:eclipse_connection_up)
+      on_exit(fn -> Eclipse.Events.unsubscribe(:eclipse_connection_up) end)
+
+      proxy_port = get_proxy_port()
+
+      {:ok, client_socket} =
+        :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+      {:ok, _server_conn} = :gen_tcp.accept(server_listen_socket, 1_000)
+
+      assert_receive {:eclipse_event, :eclipse_connection_up, %{conn_pid: conn_pid}}, 500
+      assert is_pid(conn_pid)
+
+      :gen_tcp.close(client_socket)
+    end
+
+    @tag :connection_lifecycle
+    test "subscriber receives :eclipse_connection_down with reason on terminate/2",
+         %{server_listen_socket: server_listen_socket} do
+      Eclipse.Events.subscribe(:eclipse_connection_down)
+      on_exit(fn -> Eclipse.Events.unsubscribe(:eclipse_connection_down) end)
+
+      proxy_port = get_proxy_port()
+
+      {:ok, client_socket} =
+        :gen_tcp.connect({127, 0, 0, 1}, proxy_port, [:binary, {:active, false}])
+
+      {:ok, _server_conn} = :gen_tcp.accept(server_listen_socket, 1_000)
+
+      # Disconnect client → conn handler runs terminate/2.
+      :gen_tcp.close(client_socket)
+
+      assert_receive {:eclipse_event, :eclipse_connection_down,
+                      %{conn_pid: conn_pid, reason: reason}},
+                     500
+
+      assert is_pid(conn_pid)
+      # Normal shutdown after tcp_closed.
+      assert reason == :normal
+    end
+  end
 end

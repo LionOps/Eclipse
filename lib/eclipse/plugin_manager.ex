@@ -276,6 +276,12 @@ defmodule Eclipse.PluginManager do
         ordered_specs = Enum.map(order, fn mod -> {mod, Map.get(opts_map, mod, [])} end)
         {new_state, started} = start_modules_in_order(ordered_specs, state)
         broadcast_chain_changed_for_modules(started)
+
+        # Publish :eclipse_plugin_loaded per module that actually started.
+        Enum.each(started, fn mod ->
+          Eclipse.Events.publish(:eclipse_plugin_loaded, %{module: mod})
+        end)
+
         {:reply, :ok, new_state}
     end
   end
@@ -296,6 +302,7 @@ defmodule Eclipse.PluginManager do
             new_plugins = Map.put(state.plugins, module, %{status: :running, opts: opts})
             new_state = %{state | plugins: new_plugins, monitors: new_monitors}
             broadcast_chain_changed_for(module)
+            Eclipse.Events.publish(:eclipse_plugin_started, %{module: module})
             {:reply, :ok, new_state}
 
           {:error, reason} ->
@@ -315,7 +322,13 @@ defmodule Eclipse.PluginManager do
         {:reply, {:error, :not_loaded}, state}
 
       _entry ->
-        Eclipse.PluginSupervisor.stop_plugin(module)
+        case Eclipse.PluginSupervisor.stop_plugin(module) do
+          :ok ->
+            :ok
+
+          {:error, :not_found} ->
+            :ok
+        end
 
         # Proactively remove the monitor ref so the incoming :DOWN
         # (reason=:shutdown) does not fire a second broadcast_chain_changed.
@@ -331,6 +344,7 @@ defmodule Eclipse.PluginManager do
 
         new_plugins = Map.update!(state.plugins, module, &%{&1 | status: :stopped})
         broadcast_chain_changed_for(module)
+        Eclipse.Events.publish(:eclipse_plugin_stopped, %{module: module})
         {:reply, :ok, %{state | plugins: new_plugins, monitors: new_monitors}}
     end
   end
@@ -349,6 +363,12 @@ defmodule Eclipse.PluginManager do
       |> Map.new()
 
     broadcast_chain_changed_for(module)
+
+    # Publish :eclipse_plugin_stopped with reason: :unload so subscribers
+    # can distinguish unload-initiated shutdowns from stop/1 ones. Without
+    # this, dashboard tooling that tracks plugin status sees unload
+    # transitions disappear silently while stop/1 emits an event.
+    Eclipse.Events.publish(:eclipse_plugin_stopped, %{module: module, reason: :unload})
     {:reply, :ok, %{state | plugins: new_plugins, monitors: new_monitors}}
   end
 
@@ -563,6 +583,12 @@ defmodule Eclipse.PluginManager do
         )
 
         broadcast_chain_changed_for(module)
+
+        Eclipse.Events.publish(:eclipse_plugin_crashed, %{
+          module: module,
+          reason: :restart_exhausted
+        })
+
         {:noreply, state}
     end
   end

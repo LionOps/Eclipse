@@ -2,16 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
-status: ready_to_plan
-last_updated: 2026-05-29T00:00:00.000Z
-last_activity: 2026-05-28 -- Plan 06.4-09 complete (SUMMARY.md backfilled + committed; 8 SPEC §Constraints commits; 15/15 SPEC §AC pass)
+status: "Phase 07 shipped — PR #27"
+last_updated: "2026-05-31T20:38:37.370Z"
+last_activity: 2026-05-31
 progress:
-  total_phases: 15
-  completed_phases: 11
-  total_plans: 0
-  completed_plans: 0
-  percent: 73
-stopped_at: Phase 06.4 complete (10/9) — ready to discuss Phase 7
+  total_phases: 11
+  completed_phases: 1
+  total_plans: 6
+  completed_plans: 6
+  percent: 9
 ---
 
 # Project State
@@ -19,16 +18,16 @@ stopped_at: Phase 06.4 complete (10/9) — ready to discuss Phase 7
 ## Project Reference
 
 **Core value:** A reliable, extensible proxy with a plugin architecture that enables game automation without being limited by client-side performance or language constraints.
-**Current focus:** Phase 7 — events, timers & hot reload
+**Current focus:** Phase 8 — client transport & command queuing
 
 ## Current Position
 
-Phase: 7
+Phase: 8
 Plan: Not started
-Status: Ready to plan
-Last activity: 2026-05-28
+Status: Phase 07 shipped — PR #27
+Last activity: 2026-06-01 - Fast fix 440e724: trap exit in lifecycle_events_test + plugin_manager_test setup (CI race follow-up to 3fb3fdf)
 
-Progress: [███████░░░] 73% (11 of 15 phases complete — Phase 7 not yet planned)
+Progress: [████████░░] 80% (12 of 15 phases complete — Phase 7 done)
 
 ## Completed Phases
 
@@ -45,6 +44,7 @@ Progress: [███████░░░] 73% (11 of 15 phases complete — Pha
 | 06.2 | Trigger enable/disable + one-shot effects | 6 |
 | 06.3 | Chain cancellation handler decorator | 5 |
 | 06.4 | Back-compat audit and removal | 9 |
+| 07 | Events, Timers & Hot Reload (TMR-01..03 + EVT-01..02 + HOT-01..02; closes 7/7 :eclipse_* lifecycle topics) | 6 |
 
 ## Accumulated Context
 
@@ -78,6 +78,7 @@ Progress: [███████░░░] 73% (11 of 15 phases complete — Pha
 - Phase 6 Plan 07: Eclipse.Plugins.Ping built-in (D-12 worked example) lands at `lib/eclipse/plugins/ping.ex` — `use Eclipse.Plugin, name: :eclipse_ping, deps: []` + `match {:gmcp, "Eclipse.Ping", direction: :client, effect: :gag}` + arity-4 `on_ping/4` that builds `Segment.gmcp("Eclipse.Pong", %{ts: System.system_time(:millisecond)}, :server)` and routes via `ConnectionHandler.inject/2`. The plugin autoloads via `Eclipse.Application`'s plugin_list prefix in BOTH test mode and production mode (D-12 — framework-shipped, not opt-in). The historical `unless plugin_list == []` guard in `Eclipse.Application.start/2` was removed (Rule 1 — Elixir's type checker correctly identified the dead branch since plugin_list is now never empty). STR-06 acceptance landed in `test/eclipse/plugin_test.exs` Phase 6 STR-06 describe block — 3 end-to-end @alias tests using the new `Eclipse.TestPlugins.AliasReplacer` fixture (with NAMED `&__MODULE__.replace_kk/2` reference, NOT inline closure, so module-attribute storage round-trip is safe). M-2 acceptance — setup invokes `__eclipse_register_chains__/0` synchronously from the test process; no Process.sleep. STR-07 acceptance landed via `test/eclipse/eclipse_ping_test.exs` un-skip — 5 active tests pinning the Eclipse.Ping → Eclipse.Pong round-trip + gag-at-proxy→server-boundary; setup uses real :gen_tcp loopback for state.server_socket so absence-of-bytes can be observed via :gen_tcp.recv timeout. Pattern: built-in framework plugin via Application autoload prefix — every future Eclipse.Plugin.* / Eclipse.Trigger.* / Eclipse.Config.* core command will follow the same shape (`{Module, []} | profile_plugins`) in both test and production branches. Pattern: test-process-as-chain-owner for end-to-end @alias tests via synchronous `__eclipse_register_chains__/0` invocation — eliminates timing flakiness vs PluginSupervisor.start_plugin + Process.sleep. Pattern: re-invoke `handle_info({:inject, ...}, state)` from the test process when the test process IS the conn pid (production conn pid's mailbox does this naturally; tests must explicitly pump). 4 deviations auto-fixed (1 Rule 1 type-checker bug, 1 Rule 1 leftover :plan_05_pending skip on connection_handler_test.exs:1518 that Plan 05 SUMMARY missed, 2 Rule 1 false-positive dialyzer ignores for ping.ex). Manifest expanded from plan's 4 files to 8 files (3 lib, 5 tests, 1 dialyzer-config). BLOCKER #3 manifest gate satisfied — `lib/eclipse/connection_handler.ex` is NOT in any Plan 07 commit. Phase gate green: `mix test` 351→359 (+8 net new); `mix dialyzer` 8/8→10/10 clean (2 new false-positive ignores); `mix credo --strict` baseline preserved (6 readability + 1 software design — 0 introduced); `grep -rn "^\s*@trigger\s" lib/ test/` exactly 1 hit (the deliberate Req. 9 CompileError test in plugin_test.exs:307). Phase 6 COMPLETE — all 8 plans landed; STR-05 through STR-10 have full acceptance coverage.
 - Phase 6.1: cancel_on + timeout: + idle_timeout: shipped (PR #21, merged 2026-05-19, commit c55fdd8). DSL macro renamed `cancel_on` → `oc_cancel_on` per quick task 260515-kx1 (commit 54d16b6, 2026-05-15) to conform with the oc_ bigram-prefix convention. Cursor ETS row reshape `{key, step_index, ctx}` → `{key, step_index, ctx, timer_ref}` landed. `{:chain_cancelled, id, reason}` message contract + default no-op `handle_info` clause + `__before_compile__/1` clause-injection boundary established — these are the substrate Phase 6.3 builds on.
 - [Phase ?]: Phase 6.3 Plan 05 (WR-02 gap closure): added shared wrap_unused_reason_ast/2 helper called from both build_per_def_on_cancelled_clauses/2 and build_module_default_on_cancelled_clauses/3. When reason_ast is a bare non-underscore-prefixed variable, the helper prepends '_ = unquote(reason_ast)' to the body so the def-head binding counts as used under mix compile --warnings-as-errors --force. D-08 var-name preservation intact (def head pattern unchanged). Real-on-disk fixture compile test in test/eclipse/plugin/oc_on_cancelled_warnings_test.exs (Code.eval_string does not propagate --warnings-as-errors). Phase 6.3 HUMAN-UAT now 2/2 pass; phase complete.
+- Phase 7 Plan 06: HOT-01 + HOT-02 shipped — Eclipse.Reload.reload/1 + Eclipse.FileWatcher land the seventh of seven :eclipse_* reserved framework topics (:eclipse_plugin_reloaded). reload/1 is a pure synchronous module — no GenServer, no supervisor entry. Compile-first ordering (try_compile → stop → purge_and_load_binary → start → publish → Logger.info): a syntax error short-circuits the with-chain BEFORE PluginManager.stop runs, so the old plugin keeps serving. Load mechanism uses :code.load_binary/3 with the fresh bytecode from Code.compile_file/1 — NOT the disk-reading load form, which would re-pick the stale .beam from :code.get_path. try_compile/2 and purge_and_load_binary/3 are exposed as @doc false def helpers so the :behavior_change regression test can exercise the load mechanism in isolation, bypassing reload/1's PluginManager.stop short-circuit on unmanaged fixtures. FileWatcher gates events on .ex suffix + lib/eclipse/plugins/ allowlist (Path.expand + containment check; path-traversal mitigation); in_flight flag prevents reentrant reloads; post-flush re-arm at end of :flush is defense-in-depth (structurally unreachable from natural message flow under the v1 synchronous handler — the GenServer callback serialises everything during the reload loop; companion test injects pending + in_flight: true via :sys.replace_state/3). Eclipse.Application.build_children/2 @doc false helper gates FileWatcher into the supervision tree only when env == :dev; @compile_env Mix.env() module attribute captures the env at compile time so prod releases never call runtime Mix. Five Rule-1/Rule-2/Rule-3 deviations auto-fixed: file_system :only widened to [:dev, :test] (credo transitive resolver), MismatchedDelimiterError added to rescue list (Elixir 1.19 parallel-checker), Code.compile_file wrapped in ignore_module_conflict (sibling-module redefinition cascade), FileSystem.start_link tolerates :ignore (sandboxed CI envs without inotify-tools), @compile_env Mix.env() capture (prod-release safety). 660 tests / 0 failures; dialyzer baseline preserved; teardown_grep gate green. Phase 7 PHASE GATE: GREEN. Patterns: (a) synchronous orchestration via with-chain pure module — no behaviour, no supervisor, no GenServer; (b) test-callable @doc false def helpers (pattern shared with Eclipse.Application.build_children/2 and Phoenix.Controller internal helpers); (c) :sys.replace_state/3 as the principled way to exercise code paths that synchronous handlers make naturally unreachable from manual send-then-observe-mailbox; (d) @compile_env Mix.env() module attribute — bake the build-time env into the BEAM rather than calling Mix at runtime; (e) per-init opts injection points (:reload_fun, :path_to_module_fun) — test stubs without behaviour ceremony.
 
 ### Pending Todos
 
@@ -103,9 +104,11 @@ None.
 | 260511-rh4 | PR 19 follow-up code-review findings — 11 warnings + 2 info, 10 atomic commits | 2026-05-11 | 87fffb4 | [260511-rh4-pr-19-followup-review-findings-fix-everything](./quick/260511-rh4-pr-19-followup-review-findings-fix-everything/) |
 | 260511-w5p | PR 19 third-pass review findings — 1 BLOCKER + 1 WARNING + 3 INFO, 5 atomic commits | 2026-05-11 | 3f98605 | [260511-w5p-pr-19-third-pass-blocker-warning-and-three-info](./quick/260511-w5p-pr-19-third-pass-blocker-warning-and-three-info/) |
 | 260515-kx1 | rename cancel_on DSL macro to oc_cancel_on (oc_ bigram-prefix convention) | 2026-05-15 | 54d16b6 | [260515-kx1-rename-cancel-on-dsl-macro-to-oc-cancel-](./quick/260515-kx1-rename-cancel-on-dsl-macro-to-oc-cancel-/) |
+| 260531-roo | Fix CI failures on PR #27 — mix format pass + drop dialyzer pattern_match_cov dead clause in PluginManager `:stop` handler | 2026-05-31 | fc5f687 | [260531-roo-fix-ci-failures-on-pr-27-run-mix-format-](./quick/260531-roo-fix-ci-failures-on-pr-27-run-mix-format-/) |
+| 260531-uzz | Fix CI failures on PR #27 round 2 — trap exit in reload_test setup (CI race), cond→if in oc_subscribe macro, apply/3→direct in reload_test, alias inline test fixtures in oc_subscribe_test (10 credo --strict findings) | 2026-06-01 | e22579d | [260531-uzz-fix-ci-failures-on-pr-27-round-2-catch-e](./quick/260531-uzz-fix-ci-failures-on-pr-27-round-2-catch-e/) |
 
 ## Session Continuity
 
-Last session: 2026-05-26T15:37:06.547Z
-Resume file: None
-Last action: Phase 6.1 PR #21 merged to main (commit c55fdd8). Synced local main, deleted phase branch. Next: `/gsd-spec-phase 6.2` (Trigger enable/disable + one-shot effects) — already has rich INSERTED decisions + UAT regression targets in ROADMAP.md; spec-phase will lock SPEC.md and surface any remaining ambiguities. Phase 6.3 (chain-cancellation handler decorator) is also eligible now since 6.1 shipped the substrate, but is queued behind 6.2 per roadmap order.
+Last session: 2026-05-31T02:50:00Z
+Resume file: .planning/phases/07-events-timers-hot-reload/07-06-SUMMARY.md
+Last action: Phase 7 Plan 06 executed and committed (commits 4ed9bd2 + 7ac68fd + 84d9744). HOT-01 + HOT-02 shipped; seventh :eclipse_* reserved framework topic (:eclipse_plugin_reloaded) closed. Phase 7 PHASE GATE green: 660 tests / 0 failures; dialyzer baseline preserved; teardown_grep gate clean. Next: ship the Phase 7 PR for review, then `/gsd-spec-phase 08` (Client Transport & Command Queuing) per ROADMAP.md sequence.

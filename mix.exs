@@ -162,7 +162,14 @@ defmodule Eclipse.MixProject do
       {:stream_data, "~> 1.3", only: [:test, :dev]},
       {:mox, "~> 1.2", only: :test},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
-      {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      # Widened from `only: [:dev]` because credo (already in :dev + :test) lists
+      # file_system as an optional dep with `only: [:dev, :test]`. Mix's dep
+      # resolver requires our :only set to be a superset of every consumer's;
+      # `[:dev]` alone causes "Dependencies have diverged". Production builds
+      # still exclude file_system — `:prod` is absent from the list, which is
+      # the load-bearing constraint (HOT-02 dev-only contract).
+      {:file_system, "~> 1.0", only: [:dev, :test]}
     ]
   end
 end

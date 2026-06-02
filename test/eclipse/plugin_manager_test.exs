@@ -28,8 +28,16 @@ defmodule Eclipse.PluginManagerTest do
     |> Enum.each(fn pid ->
       if Process.alive?(pid) do
         case DynamicSupervisor.terminate_child(Eclipse.PluginSupervisor, pid) do
-          :ok -> :ok
-          {:error, :not_found} -> catch_exit(GenServer.stop(pid, :normal, 500))
+          :ok ->
+            :ok
+
+          {:error, :not_found} ->
+            _ =
+              try do
+                GenServer.stop(pid, :normal, 500)
+              catch
+                :exit, _ -> :ok
+              end
         end
       end
     end)

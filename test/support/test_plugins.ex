@@ -888,3 +888,122 @@ defmodule Eclipse.TestPlugins.Support do
     pid
   end
 end
+
+# ---------------------------------------------------------------------------
+# Events / timers / reload scaffold fixtures — Subscriber / TimerUser / Reloadable
+# ---------------------------------------------------------------------------
+# Bare scaffold modules used by the events_test.exs / timers_test.exs /
+# reload_test.exs / oc_subscribe_test.exs / lifecycle_events_test.exs suite.
+# Each declares state shape consistent with the existing TestPlugin.WithState
+# convention (top-level `__eclipse__: %{name:, deps:}` map plus
+# fixture-specific keys).
+#
+#   * Subscriber  — later extended to add `oc_subscribe(:test_topic)` plus a
+#     matching `def on_test/2` clause that records payloads into
+#     `:events_received`.
+#   * TimerUser   — later extended to call `Eclipse.Timers.schedule_after/2`
+#     and `schedule_every/2` from `eclipse_init/1`.
+#   * Reloadable  — later extended with an `oc_match` chain plus an
+#     `oc_subscribe` call to verify the reregister-on-reload behavior.
+#     `:registered_at` lets reload_test.exs assert before/after divergence.
+
+defmodule Eclipse.TestPlugin.Subscriber do
+  @moduledoc """
+  EVT-02 declarative subscribe fixture. Subscribes to `:test_topic` via the
+  `oc_subscribe(:topic)` decorator and accumulates received payloads into
+  `state.events_received` (newest-first). The handler returns `{:ok, state}`
+  per the framework dispatch convention.
+  """
+  use Eclipse.Plugin, name: :test_subscriber, deps: []
+
+  oc_subscribe(:test_topic)
+
+  def on_test(payload, state) do
+    {:ok, %{state | events_received: [payload | state.events_received]}}
+  end
+
+  @impl Eclipse.Plugin
+  def eclipse_init(_opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_subscriber, deps: []},
+       events_received: []
+     }}
+  end
+end
+
+defmodule Eclipse.TestPlugin.TimerUser do
+  @moduledoc """
+  Timer-user integration fixture. Calls `Eclipse.Timers.schedule_every/2`
+  in `eclipse_init/1` so the plugin GS owns a recurring ref; the ref is
+  recorded in state for tests that want to inspect it. On plugin stop /
+  crash the GS `:DOWN` fires and Eclipse.Timers' caller-monitor sweep
+  cancels the recurring ref, halting further ticks.
+
+  Accepts a `:target` opt — when present, each tick is forwarded as
+  `{:timer_user_tick, count}` to the target pid so tests can observe
+  delivery.
+  """
+  use Eclipse.Plugin, name: :test_timer_user, deps: []
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    target = Keyword.get(opts, :target)
+    ref = Eclipse.Timers.schedule_every(50, {:timer_user_tick, 0})
+
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_timer_user, deps: []},
+       timer_refs: [ref],
+       target: target
+     }}
+  end
+
+  @impl GenServer
+  def handle_info({:timer_user_tick, count}, state) do
+    if t = state[:target], do: send(t, {:timer_user_tick, count})
+    {:noreply, state}
+  end
+end
+
+defmodule Eclipse.TestPlugin.Reloadable do
+  @moduledoc """
+  Reload-orchestration fixture. Declares one `oc_match` chain and one
+  `oc_subscribe` subscription so reload tests can prove the
+  restart-drops-state contract: both decorators re-register on the fresh
+  GenServer because both wires thread through `eclipse_init/1`.
+
+  The `oc_match` chain matches a sentinel `reload_marker` substring on
+  server-direction lines and forwards `:reload_marker_fired` to the target
+  pid (if any). The `oc_subscribe` declaration listens to
+  `:test_reload_topic` and forwards `{:reload_topic_received, payload}` to
+  the target pid so subscription re-registration after reload is
+  observable.
+  """
+  use Eclipse.Plugin, name: :test_reloadable, deps: []
+
+  oc_match({:line, ~r/reload_marker/})
+
+  def on_reload_marker(_ctx, _seg, _conn_pid, state) do
+    if t = state[:target], do: send(t, :reload_marker_fired)
+    {:ok, state}
+  end
+
+  oc_subscribe(:test_reload_topic)
+
+  def on_test_reload_topic(payload, state) do
+    if t = state[:target], do: send(t, {:reload_topic_received, payload})
+    {:ok, state}
+  end
+
+  @impl Eclipse.Plugin
+  def eclipse_init(opts) do
+    {:ok,
+     %{
+       __eclipse__: %{name: :test_reloadable, deps: []},
+       version: 1,
+       registered_at: System.monotonic_time(:millisecond),
+       target: Keyword.get(opts, :target)
+     }}
+  end
+end

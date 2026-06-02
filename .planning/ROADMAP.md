@@ -272,6 +272,34 @@ Plans:
 **Goal**: PubSub event system, timer-based scheduling, prompt evaluation loop, and live code reloading without dropping the telnet connection
 **Depends on**: Phase 3
 **Requirements**: TMR-01, TMR-02, TMR-03, EVT-01, EVT-02, HOT-01, HOT-02
+**Plans:** 5/6 plans executed
+
+Plans:
+
+**Wave 0** *(test scaffolds — must land first)*
+- [x] 07-01-PLAN.md — Wave 0 RED test scaffolds: events_test, timers_test, reload_test, plugin/oc_subscribe_test, file_watcher_test, lifecycle_events_test (skipped describes per VALIDATION.md row); extend test_plugins.ex with Subscriber/TimerUser/Reloadable fixtures and connection_handler_test.exs with prompt/connection-lifecycle describes
+
+**Wave 1** *(blocked on Wave 0 — Eclipse.Events foundation, 4 of 7 D-08 topics)*
+- [x] 07-02-PLAN.md — Eclipse.Events pure module (publish/2, subscribe/1, unsubscribe/1) over PluginRegistry (D-01, D-07, D-10); :eclipse_plugin_loaded/_started/_stopped/_crashed emissions in PluginManager (D-08); plugin_registry.ex moduledoc enrichment; un-skip EVT-01 + 4 lifecycle describes
+
+**Wave 2** *(blocked on Wave 1 — three plans parallel; no file overlap)*
+- [x] 07-03-PLAN.md — ConnectionHandler emissions (closes 3 of 7 D-08 topics + TMR-02): :eclipse_connection_up/_down/_prompt; publish-after-dispatch ordering per D-18; client-direction prompts NOT published (server-only by construction)
+- [x] 07-04-PLAN.md — Eclipse.Timers GenServer (TMR-01, TMR-03): after/2 + every/2 + cancel/1; caller-monitor sweep on :DOWN (D-15); pid-destination per D-16 (contrast with chain_runner registered-name timers); supervision-tree entry between TriggerDispatcher and Listener
+- [x] 07-05-PLAN.md — oc_subscribe macro (EVT-02): bare-macro decorator + :eclipse_subscriptions accumulator; __before_compile__/1 emits __eclipse_register_subscriptions__/0 def + per-topic handle_info clauses; compile-time :eclipse_* reserved-prefix rejection for non-Eclipse modules (R4 mitigation); framework init/1 calls register_subscriptions
+
+**Wave 3** *(blocked on Waves 1 + 2 — final wave; carries the file_system dep)*
+- [x] 07-06-PLAN.md — Eclipse.Reload + Eclipse.FileWatcher + mix.exs file_system dep (HOT-01, HOT-02): reload/1 compile-first orchestration (Pattern 4) with five failure modes; :eclipse_plugin_reloaded fires on success only (D-26 — 7th of 7 topics); FileWatcher debounced 200ms (D-23) with .ex filter + lib/eclipse/plugins/ allowlist + in_flight guard (R3); conditionally supervised only when Mix.env() == :dev; blocking-human-verify checkpoint for file_system package legitimacy (slopcheck substitute)
+
+Cross-cutting constraints:
+- D-01 (PluginRegistry substrate) — Plan 02 (publish/subscribe wrap), all subsequent plans (consumers).
+- D-08 reserved topics — Plan 02 emits 4 (plugin lifecycle), Plan 03 emits 2 (connection lifecycle) + 1 (prompt), Plan 06 emits 1 (reloaded) — TOTAL 7/7.
+- D-09 :middleware_chain_changed NOT migrated — verified by Plan 02's broadcast_chain_changed preservation (no edit to that function).
+- D-22 restart-drops-state — Plan 06 verifies via reregister_chains + reregister_subscriptions tests against Plan 05's macro pipeline.
+- CLAUDE.md PluginManager-ETS-heir invariant — Plan 04 preserves supervision order; Plan 06 conditionally appends without disturbing it.
+- CLAUDE.md macro invariant (require Logger position) — Plan 05 inserts AFTER require Logger; verified at __before_compile__/1 splice point.
+- Phase 6.1 D-02 author-clauses-first ordering — Plan 05's per-topic handle_info clauses join the existing handle_info_overridable_ast machinery (DO NOT duplicate it).
+- D-16 timer-destination inversion — Plan 04 uses pid destinations; documented in Eclipse.Timers.@moduledoc; chain_runner.ex unchanged.
+- file_system dep is only: [:dev] — Plan 06 ships it; Plans 01-05 add zero packages; checkpoint:human-verify gates the install.
 
 ### Phase 8: Client Transport & Command Queuing
 **Goal**: Pluggable client transport protocols and game command queue management

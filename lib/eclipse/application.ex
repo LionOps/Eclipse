@@ -6,20 +6,17 @@ defmodule Eclipse.Application do
   use Application
   require Logger
 
+  # `Mix.env()` resolves at COMPILE time and is baked into the BEAM file.
+  # In a prod release Mix is not loaded, so a runtime `Mix.env/0` call would
+  # crash; capturing the value here means we make exactly one Mix call —
+  # during compile — and store the result as a literal atom in the module.
+  @compile_env Mix.env()
+
   @impl true
   def start(_type, _args) do
     {listen_port, plugin_list} = resolve_startup_config()
 
-    children = [
-      Eclipse.PluginRegistry.child_spec([]),
-      Eclipse.PluginSupervisor,
-      # PluginManager is the ETS heir for the trigger tables, so it MUST start
-      # before TriggerDispatcher whose `handle_continue(:create_tables, _)`
-      # uses Process.whereis(Eclipse.PluginManager) to wire the heir option.
-      Eclipse.PluginManager,
-      Eclipse.Middleware.TriggerDispatcher,
-      Eclipse.Listener.child_spec(port: listen_port)
-    ]
+    children = build_children(@compile_env, listen_port)
 
     opts = [strategy: :one_for_one, name: Eclipse.Supervisor]
     {:ok, sup_pid} = Supervisor.start_link(children, opts)
@@ -38,6 +35,45 @@ defmodule Eclipse.Application do
     end
 
     {:ok, sup_pid}
+  end
+
+  @doc false
+  # Returns the supervision tree's children list for the given env. Exposed
+  # as `def` (not `defp`) so the dev-only test in
+  # `test/eclipse/file_watcher_test.exs` can call it directly and assert
+  # FileWatcher's presence in `:dev` and absence in `:test`/`:prod` without
+  # spinning up a real supervisor. `@doc false` keeps it out of the public
+  # docs surface — same convention as `Eclipse.Reload.try_compile/2` and
+  # several internal helpers in Phoenix.
+  @spec build_children(atom(), pos_integer()) :: [Supervisor.child_spec() | module()]
+  def build_children(env, listen_port) do
+    base = [
+      Eclipse.PluginRegistry.child_spec([]),
+      Eclipse.PluginSupervisor,
+      # PluginManager is the ETS heir for the trigger tables, so it MUST start
+      # before TriggerDispatcher whose `handle_continue(:create_tables, _)`
+      # uses Process.whereis(Eclipse.PluginManager) to wire the heir option.
+      Eclipse.PluginManager,
+      Eclipse.Middleware.TriggerDispatcher,
+      # Eclipse.Timers is a singleton GenServer providing imperative timer
+      # scheduling for plugin authors. It has no ETS dependency and is
+      # placed after TriggerDispatcher to preserve the visual order
+      # PluginRegistry → PluginSupervisor → PluginManager → TriggerDispatcher
+      # → Timers → Listener.
+      Eclipse.Timers,
+      Eclipse.Listener.child_spec(port: listen_port)
+    ]
+
+    # Eclipse.FileWatcher is dev-only — never enters the supervision tree in
+    # `:test` or `:prod`. The file_system dep is scoped to dev/test for
+    # transitive-resolver reasons (credo brings it as an optional dep with
+    # the same scope) but the watcher process itself is gated here so prod
+    # builds never run an inotify listener.
+    if env == :dev do
+      base ++ [Eclipse.FileWatcher]
+    else
+      base
+    end
   end
 
   # Two startup paths:
