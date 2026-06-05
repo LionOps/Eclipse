@@ -1007,3 +1007,83 @@ defmodule Eclipse.TestPlugin.Reloadable do
      }}
   end
 end
+
+# ---------------------------------------------------------------------------
+# CommandQueue inject-observation helpers (CMB-01 / CMB-02)
+# ---------------------------------------------------------------------------
+#
+# CommandQueue calls `ConnectionHandler.inject(conn_pid, seg)`, which is
+# `send(conn_pid, {:inject, seg})`. No mock transport is needed — use the
+# test process itself as `conn_pid`.
+#
+# Pattern for CMB-01 integration tests:
+#
+#   setup do
+#     {:ok, q_pid} = start_supervised({Eclipse.Plugins.CommandQueue, []})
+#     :ok
+#   end
+#
+#   test "fires command on prompt", %{} do
+#     Eclipse.Events.publish(:eclipse_connection_up, %{conn_pid: self()})
+#     Eclipse.Plugins.CommandQueue.append(:eqbal, ["slash target"])
+#     Eclipse.Events.publish(:eclipse_prompt, %{conn_pid: self(), prompt_text: ""})
+#     assert_receive {:inject, %Eclipse.Segment{type: :line, source: :client, raw_text: text}}
+#     assert text =~ ~r/queue eqbal/
+#   end
+#
+# Pattern for direct state inspection:
+#
+#   state = :sys.get_state(q_pid)
+#   assert state.queues[:eqbal].fsm == :sending
+#
+# The `conn_pid: self()` approach works because:
+#   1. `on_connection_up` handler stores `conn_pid` in the GenServer state.
+#   2. `process_all_ready/2` calls `fire_entry(conn_pid, ...)` for each READY
+#      queue with entries.
+#   3. `fire_entry` calls `ConnectionHandler.inject(conn_pid, seg)` which is
+#      `send(conn_pid, {:inject, seg})`.
+#   4. The test process's mailbox receives the `{:inject, seg}` message.
+#
+# For direct handler-call tests (no GenServer overhead), use:
+#
+#   {:ok, state} = CommandQueue.eclipse_init([])
+#   state = %{state | conn_pid: self()}
+#   {:ok, new_state} = CommandQueue.on_prompt(%{conn_pid: self(), prompt_text: ""}, state)
+#   assert_received {:inject, %Eclipse.Segment{raw_text: text}}
+#
+# This approach is used in the active CMB-01 tests in command_queue_test.exs.
+defmodule Eclipse.TestPlugins.QueueHelper do
+  @moduledoc """
+  Inject-observation helpers for CommandQueue tests.
+
+  Provides utility functions for tests that verify CommandQueue behavior.
+  The primary pattern — using `self()` as `conn_pid` — does not require
+  any helper module, but this module documents the pattern and provides
+  convenience functions for more complex integration scenarios.
+  """
+
+  @doc false
+  def assert_injected_text(timeout \\ 100) do
+    receive do
+      {:inject, %Eclipse.Segment{raw_text: text}} -> text
+    after
+      timeout ->
+        raise ExUnit.AssertionError,
+          message: "Expected {:inject, seg} in mailbox but got none within #{timeout}ms"
+    end
+  end
+
+  @doc false
+  def drain_injected_texts do
+    drain_injected_texts_acc([])
+  end
+
+  defp drain_injected_texts_acc(acc) do
+    receive do
+      {:inject, %Eclipse.Segment{raw_text: text}} ->
+        drain_injected_texts_acc([text | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+end

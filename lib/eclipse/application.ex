@@ -24,10 +24,10 @@ defmodule Eclipse.Application do
     Logger.info("Eclipse proxy listening on port #{listen_port}")
 
     # Load plugins after supervisor is running (PluginManager must be started first).
-    # Eclipse.Plugins.Ping is the only framework-shipped plugin today; it may be
-    # retired before v1, at which point an empty plugin_list is legitimate. Guard
-    # the load + log so an empty list is a clean no-op rather than a "Loaded 0
-    # plugin(s):" line.
+    # Eclipse.Plugins.Ping and Eclipse.Plugins.CommandQueue are the framework-shipped
+    # plugins today; either may be retired before v1, at which point an empty
+    # plugin_list is legitimate. Guard the load + log so an empty list is a clean
+    # no-op rather than a "Loaded 0 plugin(s):" line.
     unless Enum.empty?(plugin_list) do
       Eclipse.PluginManager.load(plugin_list)
       plugin_names = Enum.map_join(plugin_list, ", ", fn {m, _} -> inspect(m) end)
@@ -79,8 +79,8 @@ defmodule Eclipse.Application do
   # Two startup paths:
   #
   #   1. `framework_plugins_only: true` — test-mode escape hatch. No TOML
-  #      profile is read; the framework-shipped Eclipse.Plugins.Ping is the
-  #      only plugin loaded. Tests that need additional plugins call
+  #      profile is read; the framework-shipped Ping and CommandQueue plugins
+  #      are the only plugins loaded. Tests that need additional plugins call
   #      Eclipse.PluginManager.load/1 from their own setup blocks. This
   #      branch exists because tests set mud_host/mud_port via
   #      Application.put_env in their own setup blocks (see
@@ -89,12 +89,12 @@ defmodule Eclipse.Application do
   #
   #   2. Profile path (production) — load profile TOML from disk, merge
   #      per-plugin config + persisted state, build the autoload list.
-  #      Eclipse.Plugins.Ping is prepended to the autoload list so it ships
-  #      regardless of profile contents.
+  #      Eclipse.Plugins.Ping and Eclipse.Plugins.CommandQueue are prepended
+  #      to the autoload list so they ship regardless of profile contents.
   defp resolve_startup_config do
     if Application.get_env(:eclipse, :framework_plugins_only, false) do
       listen_port = Application.get_env(:eclipse, :listen_port, 7777)
-      {listen_port, [{Eclipse.Plugins.Ping, []}]}
+      {listen_port, [{Eclipse.Plugins.Ping, []}, {Eclipse.Plugins.CommandQueue, []}]}
     else
       # Load profile: CLI arg → ECLIPSE_PROFILE env → crash with clear message.
       profile_name = resolve_profile_name()
@@ -162,10 +162,13 @@ defmodule Eclipse.Application do
           end
         end)
 
-      # Eclipse.Plugins.Ping is framework-shipped: a regular plugin module, but
-      # autoloaded by Application rather than opt-in via profile autoload.
-      # Prepended so it loads regardless of profile.
-      plugin_list = [{Eclipse.Plugins.Ping, []} | profile_plugins]
+      # Eclipse.Plugins.Ping and Eclipse.Plugins.CommandQueue are framework-shipped:
+      # regular plugin modules autoloaded by Application rather than opt-in via
+      # profile autoload. Prepended so they load regardless of profile.
+      plugin_list = [
+        {Eclipse.Plugins.Ping, []},
+        {Eclipse.Plugins.CommandQueue, []} | profile_plugins
+      ]
 
       {listen_port, plugin_list}
     end

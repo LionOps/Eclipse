@@ -18,7 +18,7 @@ Eclipse is built in ten phases that move from raw TCP byte forwarding up through
 - [x] **Phase 6.3: Chain cancellation handler decorator (INSERTED, PROPOSED)** — `on_chain_cancelled do ... end` bare-macro decorator that pairs with a chain `def` and compiles to `handle_info({:chain_cancelled, id, reason}, state)` clauses, co-locating cancellation handling with the chain declaration for all three reasons (`:cancel_on` / `:absolute_timeout` / `:idle_timeout`). Optional module-level `on_chain_cancelled_default` covers cross-cutting policy (logging, telemetry). Pure DSL ergonomics — no runtime change, no new struct fields, no cursor reshape. SPEC Req. 10 default no-op stays intact for plugins that opt out. (completed 2026-05-26)
 - [x] **Phase 6.4: Back-compat audit and removal (INSERTED)** — Per the no-backwards-compatibility-through-milestone-1 assumption, audit Phases 1–5.3 for shims, dual-shape APIs, polymorphic helpers, deprecated branches, transitional struct fields, and legacy test fixtures; rip out or document. Scheduled between Phase 6 and Phase 7 so the audit completes before Phase 7 adds new surface area (PubSub event system, timer scheduling, hot reload) that would otherwise compound the back-compat surface to sweep. (completed 2026-05-28)
 - [ ] **Phase 7: Events, Timers & Hot Reload** — PubSub event system, timer-based scheduling, prompt evaluation loop, and live code reloading
-- [ ] **Phase 8: Client Transport & Command Queuing** — Pluggable client transport protocols and game command queue management
+- [x] **Phase 8: Client Transport & Command Queuing** — Pluggable client transport protocols and game command queue management (completed 2026-06-02)
 - [ ] **Phase 9: Combat Intelligence** — Probabilistic state tracking, behavior tree engine, Elixir DSL routes, and runtime overrides
 - [ ] **Phase 10: Log Capture & Replay** — Combat session recording, log replay through route engine, and divergence detection
 
@@ -302,9 +302,27 @@ Cross-cutting constraints:
 - file_system dep is only: [:dev] — Plan 06 ships it; Plans 01-05 add zero packages; checkpoint:human-verify gates the install.
 
 ### Phase 8: Client Transport & Command Queuing
-**Goal**: Pluggable client transport protocols and game command queue management
+**Goal**: Pluggable client transport protocols and game command queue management — an `Eclipse.CommandQueue` plugin GenServer above `inject/2` managing all 14 Aetolia queue types with echo-sentinel FSM tracking and PubSub completion events
 **Depends on**: Phase 5
 **Requirements**: CMB-01, CMB-02
+**Plans**: 3 plans in 3 waves
+
+Plans:
+
+**Wave 1** *(substrate — Wave 0 scaffold + module + public API)*
+- [x] 08-01-PLAN.md — Wave 0 test scaffold + CommandQueue module: 14-type state map (D-11..D-13), append/budge/clear public API, sentinel-wrap formula (D-07), :eclipse_prompt/:eclipse_connection_up subscribe, fire-to-server via inject/2 (D-02/D-06) — CMB-01
+
+**Wave 2** *(blocked on 08-01 — same file; FSM + lifecycle on the substrate)*
+- [x] 08-02-PLAN.md — Imperative sentinel triggers (single gag+notify trigger, confirmed), SENDING→WAITING→READY FSM (D-08), :aetolia_queue_complete PubSub (D-09), throttle reset (D-10), death clear (D-14), immediate no-prefix (D-12) + axes2 + free ETS resolution with eqbal fallback (D-15) — CMB-02
+
+**Wave 3** *(blocked on 08-01 + 08-02 — Application registration + phase gate)*
+- [x] 08-03-PLAN.md — Register Eclipse.Plugins.CommandQueue in both Application startup branches (mirrors Ping autoload) + full phase-gate validation (mix test / compile / dialyzer / credo) — CMB-01, CMB-02
+
+Cross-cutting constraints:
+- Single production file (`lib/eclipse/plugins/command_queue.ex`) — Plans 01 and 02 modify it in serial waves (file-overlap forces ordering).
+- D-02/D-06 inject/2 is the ONLY raw write primitive — CommandQueue calls it, never opens raw :gen_tcp (CLAUDE.md invariant).
+- Atom-table safety — queue-type atoms come only from the closed compile-time `@all_types` map; `String.to_existing_atom/1` for all derivations, never `String.to_atom/1`.
+- D-15 free queue is Phase-9-dependent (reads Phase 9's balance ETS table); falls back to eqbal when the table is absent.
 
 ### Phase 9: Combat Intelligence
 **Goal**: Probabilistic state tracking, behavior tree engine, Elixir DSL routes, and runtime overrides
