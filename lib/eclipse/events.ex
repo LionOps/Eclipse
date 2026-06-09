@@ -2,16 +2,18 @@ defmodule Eclipse.Events do
   @moduledoc """
   Plugin-author-facing PubSub for cross-plugin coordination.
 
-  `Eclipse.Events` is a pure module wrapper over `Eclipse.PluginRegistry`
+  `Eclipse.Events` is a pure module wrapper over `Eclipse.EventRegistry`
   (Elixir's `Registry` with `keys: :duplicate`). It exposes three operations:
 
     * `publish/2` — fan out an envelope to every subscriber of a topic.
     * `subscribe/1` — register the calling process as a topic subscriber.
     * `unsubscribe/1` — drop the calling process's subscription for a topic.
 
-  No GenServer, no supervised state, no separate Registry — `Eclipse.Events`
-  shares the already-supervised `Eclipse.PluginRegistry` that also backs
-  plugin name lookup and the internal `:middleware_chain_changed` broadcast.
+  `Eclipse.Events` uses a DEDICATED `Eclipse.EventRegistry` (not the shared
+  `Eclipse.PluginRegistry`). This separation keeps event subscribers out of
+  the plugin process registry, so test cleanup and tooling that iterate
+  PluginRegistry see only plugin processes, not framework event subscribers
+  such as `Eclipse.BT.Loop`.
 
   ## Envelope shape
 
@@ -118,7 +120,7 @@ defmodule Eclipse.Events do
   """
   @spec publish(atom(), term()) :: :ok
   def publish(topic, payload) when is_atom(topic) do
-    Registry.dispatch(Eclipse.PluginRegistry, topic, fn entries ->
+    Registry.dispatch(Eclipse.EventRegistry, topic, fn entries ->
       for {pid, _} <- entries, do: send(pid, {:eclipse_event, topic, payload})
     end)
 
@@ -135,7 +137,7 @@ defmodule Eclipse.Events do
   """
   @spec subscribe(atom()) :: :ok
   def subscribe(topic) when is_atom(topic) do
-    Registry.register(Eclipse.PluginRegistry, topic, nil)
+    Registry.register(Eclipse.EventRegistry, topic, nil)
     :ok
   end
 
@@ -146,7 +148,7 @@ defmodule Eclipse.Events do
   """
   @spec unsubscribe(atom()) :: :ok
   def unsubscribe(topic) when is_atom(topic) do
-    Registry.unregister(Eclipse.PluginRegistry, topic)
+    Registry.unregister(Eclipse.EventRegistry, topic)
     :ok
   end
 

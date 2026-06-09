@@ -66,7 +66,7 @@ defmodule Eclipse.ChainLatencyBench do
   end
 
   defp percentile(sorted, p) when p > 0 and p <= 1 do
-    idx = max(0, trunc(p * length(sorted)) - 1)
+    idx = max(0, ceil(p * length(sorted)) - 1)
     Enum.at(sorted, idx)
   end
 
@@ -88,10 +88,29 @@ defmodule Eclipse.ChainLatencyBench do
     [{TriggerDispatcher, :eclipse_triggers_server_line}]
   end
 
-  # Clear all three source-bucketed tables.
+  # Clear all six direction-tagged source-bucketed ETS tables. Collects both
+  # %Eclipse.Trigger{} rows AND chain-marker maps (registered via oc_match /
+  # register_chain) before unregistering, because Eclipse.Triggers.list/0 only
+  # returns Trigger structs and would miss chain markers.
+  @trigger_tables [
+    :eclipse_triggers_server_line,
+    :eclipse_triggers_server_gmcp,
+    :eclipse_triggers_server_prompt,
+    :eclipse_triggers_client_line,
+    :eclipse_triggers_client_gmcp,
+    :eclipse_triggers_client_prompt
+  ]
   defp clear_triggers do
-    Enum.each(Eclipse.Triggers.list(), fn t ->
-      Eclipse.Triggers.unregister(t.id, t.owner)
+    pairs =
+      Enum.flat_map(@trigger_tables, fn table ->
+        case :ets.whereis(table) do
+          :undefined -> []
+          _ -> Enum.map(:ets.tab2list(table), fn {{owner, id}, _} -> {owner, id} end)
+        end
+      end)
+
+    Enum.each(pairs, fn {owner, id} ->
+      Eclipse.Triggers.unregister(id, owner)
     end)
   end
 

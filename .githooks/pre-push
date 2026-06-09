@@ -5,7 +5,10 @@
 set -e
 
 echo "==> mix format --check-formatted"
-mix format --check-formatted
+if ! mix format --check-formatted; then
+  echo "ERROR: Files are not formatted. Run 'mix format' and recommit before pushing."
+  exit 1
+fi
 
 echo "==> mix credo --strict"
 mix credo --strict

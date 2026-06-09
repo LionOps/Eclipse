@@ -72,12 +72,11 @@ defmodule Eclipse.PluginSupervisor do
   Returns `:ok` on success, `{:error, :not_found}` if the plugin is not running.
   """
   def stop_plugin(module) do
-    case Registry.lookup(Eclipse.PluginRegistry, module) do
-      [{pid, _} | _] ->
-        DynamicSupervisor.terminate_child(__MODULE__, pid)
-
-      [] ->
-        {:error, :not_found}
+    case Enum.find(Registry.lookup(Eclipse.PluginRegistry, module), fn {pid, _} ->
+           Process.alive?(pid)
+         end) do
+      {pid, _} -> DynamicSupervisor.terminate_child(__MODULE__, pid)
+      nil -> {:error, :not_found}
     end
   end
 end

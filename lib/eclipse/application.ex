@@ -24,10 +24,11 @@ defmodule Eclipse.Application do
     Logger.info("Eclipse proxy listening on port #{listen_port}")
 
     # Load plugins after supervisor is running (PluginManager must be started first).
-    # Eclipse.Plugins.Ping and Eclipse.Plugins.CommandQueue are the framework-shipped
-    # plugins today; either may be retired before v1, at which point an empty
-    # plugin_list is legitimate. Guard the load + log so an empty list is a clean
-    # no-op rather than a "Loaded 0 plugin(s):" line.
+    # Framework-shipped processes: Eclipse.Plugins.Ping, Eclipse.Plugins.CommandQueue
+    # (loaded via PluginManager below), and Eclipse.BT.Loop (plain GenServer started
+    # directly in the supervision tree above — no __eclipse_deps__ call required).
+    # Either plugin may be retired before v1, at which point an empty plugin_list is
+    # legitimate. Guard the load + log so an empty list is a clean no-op.
     unless Enum.empty?(plugin_list) do
       Eclipse.PluginManager.load(plugin_list)
       plugin_names = Enum.map_join(plugin_list, ", ", fn {m, _} -> inspect(m) end)
@@ -49,6 +50,11 @@ defmodule Eclipse.Application do
   def build_children(env, listen_port) do
     base = [
       Eclipse.PluginRegistry.child_spec([]),
+      # Eclipse.EventRegistry is the dedicated pub/sub registry for
+      # Eclipse.Events.subscribe/publish. Keeping it separate from
+      # Eclipse.PluginRegistry means event subscribers (e.g. Eclipse.BT.Loop)
+      # do not appear in the plugin process registry.
+      Eclipse.EventRegistry.child_spec([]),
       Eclipse.PluginSupervisor,
       # PluginManager is the ETS heir for the trigger tables, so it MUST start
       # before TriggerDispatcher whose `handle_continue(:create_tables, _)`
@@ -59,8 +65,13 @@ defmodule Eclipse.Application do
       # scheduling for plugin authors. It has no ETS dependency and is
       # placed after TriggerDispatcher to preserve the visual order
       # PluginRegistry → PluginSupervisor → PluginManager → TriggerDispatcher
-      # → Timers → Listener.
+      # → Timers → BT.Loop → Listener.
       Eclipse.Timers,
+      # Eclipse.BT.Loop is a framework-shipped plain GenServer (not an Eclipse.Plugin).
+      # Placed after Timers (and thus after PluginManager + TriggerDispatcher) so its
+      # ETS heir wiring in handle_continue(:setup) can find PluginManager. Starts
+      # dormant — no-op until route plugins register segments via register_segment/2.
+      Eclipse.BT.Loop,
       Eclipse.Listener.child_spec(port: listen_port)
     ]
 

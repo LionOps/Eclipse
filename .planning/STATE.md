@@ -2,15 +2,15 @@
 gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
-status: completed
-last_updated: "2026-06-02T07:07:55.842Z"
-last_activity: 2026-06-02 -- Phase 08 marked complete
+status: executing
+last_updated: "2026-06-06T00:47:21.479Z"
+last_activity: 2026-06-06 -- Phase 09 execution started
 progress:
   total_phases: 11
-  completed_phases: 1
-  total_plans: 3
-  completed_plans: 3
-  percent: 9
+  completed_phases: 0
+  total_plans: 5
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -18,14 +18,14 @@ progress:
 ## Project Reference
 
 **Core value:** A reliable, extensible proxy with a plugin architecture that enables game automation without being limited by client-side performance or language constraints.
-**Current focus:** Phase 08 — client-transport-command-queuing
+**Current focus:** Phase 09 — combat-intelligence
 
 ## Current Position
 
-Phase: 08 — COMPLETE
-Plan: 1 of 3
-Status: Phase 08 complete
-Last activity: 2026-06-02 -- Phase 08 marked complete
+Phase: 09 (combat-intelligence) — EXECUTING
+Plan: 1 of 5
+Status: Executing Phase 09
+Last activity: 2026-06-08 -- Quick task 260608-kwg: fix stop_plugin/1 Registry race (flaky CI test)
 
 Progress: [████████░░] 80% (12 of 15 phases complete — Phase 7 done)
 
@@ -106,9 +106,10 @@ None.
 | 260515-kx1 | rename cancel_on DSL macro to oc_cancel_on (oc_ bigram-prefix convention) | 2026-05-15 | 54d16b6 | [260515-kx1-rename-cancel-on-dsl-macro-to-oc-cancel-](./quick/260515-kx1-rename-cancel-on-dsl-macro-to-oc-cancel-/) |
 | 260531-roo | Fix CI failures on PR #27 — mix format pass + drop dialyzer pattern_match_cov dead clause in PluginManager `:stop` handler | 2026-05-31 | fc5f687 | [260531-roo-fix-ci-failures-on-pr-27-run-mix-format-](./quick/260531-roo-fix-ci-failures-on-pr-27-run-mix-format-/) |
 | 260531-uzz | Fix CI failures on PR #27 round 2 — trap exit in reload_test setup (CI race), cond→if in oc_subscribe macro, apply/3→direct in reload_test, alias inline test fixtures in oc_subscribe_test (10 credo --strict findings) | 2026-06-01 | e22579d | [260531-uzz-fix-ci-failures-on-pr-27-round-2-catch-e](./quick/260531-uzz-fix-ci-failures-on-pr-27-round-2-catch-e/) |
+| 260608-kwg | Fix stop_plugin/1 race: filter Registry entries for live pid (PluginRegistry :duplicate mode can return stale dead pids; fixes flaky plugin_supervisor_test) | 2026-06-08 | e42099b | [260608-kwg-fix-stop-plugin-1-race-filter-registry-e](./quick/260608-kwg-fix-stop-plugin-1-race-filter-registry-e/) |
 
 ## Session Continuity
 
-Last session: 2026-06-02T05:18:48.142Z
-Resume file: .planning/phases/08-client-transport-command-queuing/08-CONTEXT.md
+Last session: 2026-06-06T00:32:27.164Z
+Resume file: .planning/phases/09-combat-intelligence/09-CONTEXT.md
 Last action: Phase 7 Plan 06 executed and committed (commits 4ed9bd2 + 7ac68fd + 84d9744). HOT-01 + HOT-02 shipped; seventh :eclipse_* reserved framework topic (:eclipse_plugin_reloaded) closed. Phase 7 PHASE GATE green: 660 tests / 0 failures; dialyzer baseline preserved; teardown_grep gate clean. Next: ship the Phase 7 PR for review, then `/gsd-spec-phase 08` (Client Transport & Command Queuing) per ROADMAP.md sequence.

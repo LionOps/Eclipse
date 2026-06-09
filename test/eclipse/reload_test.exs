@@ -382,7 +382,7 @@ defmodule Eclipse.ReloadTest do
   end
 
   defp subscribed?(topic, pid) do
-    Eclipse.PluginRegistry
+    Eclipse.EventRegistry
     |> Registry.lookup(topic)
     |> Enum.any?(fn {p, _} -> p == pid end)
   end

@@ -79,10 +79,8 @@ defmodule Eclipse.PluginSupervisorTest do
       {:ok, pid} = Eclipse.PluginSupervisor.start_plugin(Eclipse.TestPlugin.A, [])
       assert Process.alive?(pid)
 
-      :ok = Eclipse.PluginSupervisor.stop_plugin(Eclipse.TestPlugin.A)
-
-      # Give it a moment to shut down
       ref = Process.monitor(pid)
+      :ok = Eclipse.PluginSupervisor.stop_plugin(Eclipse.TestPlugin.A)
       assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 1_000
       refute Process.alive?(pid)
     end

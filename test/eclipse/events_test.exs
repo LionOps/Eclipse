@@ -2,7 +2,7 @@ defmodule Eclipse.EventsTest do
   @moduledoc """
   Tests for `Eclipse.Events.publish/2` + `subscribe/1` async fanout,
   slow-subscriber non-blocking guarantee, crash isolation, and
-  `register/:DOWN` cleanup over the shared `Eclipse.PluginRegistry`
+  `register/:DOWN` cleanup over the dedicated `Eclipse.EventRegistry`
   substrate.
   """
   use ExUnit.Case, async: false
@@ -79,7 +79,7 @@ defmodule Eclipse.EventsTest do
         end)
 
       assert_receive :subscribed, 100
-      assert [{^sub_pid, _}] = Registry.lookup(Eclipse.PluginRegistry, topic)
+      assert [{^sub_pid, _}] = Registry.lookup(Eclipse.EventRegistry, topic)
 
       ref = Process.monitor(sub_pid)
       send(sub_pid, :exit)
@@ -88,13 +88,13 @@ defmodule Eclipse.EventsTest do
       # Registry auto-removes entries on process death. Poll briefly because
       # Registry cleanup runs asynchronously after the :DOWN.
       Enum.reduce_while(1..50, nil, fn _, _ ->
-        case Registry.lookup(Eclipse.PluginRegistry, topic) do
+        case Registry.lookup(Eclipse.EventRegistry, topic) do
           [] -> {:halt, :ok}
           _ -> Process.sleep(5) && {:cont, nil}
         end
       end)
 
-      assert Registry.lookup(Eclipse.PluginRegistry, topic) == []
+      assert Registry.lookup(Eclipse.EventRegistry, topic) == []
     end
   end
 
