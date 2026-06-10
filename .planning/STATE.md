@@ -1,14 +1,14 @@
 ---
 gsd_state_version: 1.0
-milestone: v1.0
-milestone_name: milestone
-status: executing
-last_updated: "2026-06-06T00:47:21.479Z"
-last_activity: 2026-06-06 -- Phase 09 execution started
+milestone: v2.0
+milestone_name: Developer Tooling
+status: planning
+last_updated: "2026-06-10T02:43:17.302Z"
+last_activity: 2026-06-09 — v1.0 fully closed (audit incorporated, retrospective written, tag created)
 progress:
-  total_phases: 11
+  total_phases: 2
   completed_phases: 0
-  total_plans: 5
+  total_plans: 0
   completed_plans: 0
   percent: 0
 ---
@@ -17,17 +17,18 @@ progress:
 
 ## Project Reference
 
+See: .planning/PROJECT.md (updated 2026-06-09)
+
 **Core value:** A reliable, extensible proxy with a plugin architecture that enables game automation without being limited by client-side performance or language constraints.
-**Current focus:** Phase 09 — combat-intelligence
+**Current focus:** Planning Milestone 2 — Developer Tooling
 
 ## Current Position
 
-Phase: 09 (combat-intelligence) — EXECUTING
-Plan: 1 of 5
-Status: Executing Phase 09
-Last activity: 2026-06-08 -- Quick task 260608-kwg: fix stop_plugin/1 Registry race (flaky CI test)
+Milestone 1 (v1.0 Proxy Core) complete. Planning next milestone.
 
-Progress: [████████░░] 80% (12 of 15 phases complete — Phase 7 done)
+Last activity: 2026-06-09 — v1.0 archived; Milestone 2 planning via /gsd-new-milestone
+
+Progress: [██████████] v1.0 COMPLETE — 9 phases / ~60 plans shipped
 
 ## Completed Phases
 
@@ -110,6 +111,6 @@ None.
 
 ## Session Continuity
 
-Last session: 2026-06-06T00:32:27.164Z
+Last session: 2026-06-10T02:43:17.297Z
 Resume file: .planning/phases/09-combat-intelligence/09-CONTEXT.md
 Last action: Phase 7 Plan 06 executed and committed (commits 4ed9bd2 + 7ac68fd + 84d9744). HOT-01 + HOT-02 shipped; seventh :eclipse_* reserved framework topic (:eclipse_plugin_reloaded) closed. Phase 7 PHASE GATE green: 660 tests / 0 failures; dialyzer baseline preserved; teardown_grep gate clean. Next: ship the Phase 7 PR for review, then `/gsd-spec-phase 08` (Client Transport & Command Queuing) per ROADMAP.md sequence.

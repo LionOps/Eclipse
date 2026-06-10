@@ -6,6 +6,15 @@ incident) so future-you can judge whether it still earns its keep.
 
 ## API ergonomics
 
+- **Document `Eclipse.Plugins.Core.Target` as the canonical set_target API
+  for plugin authors.** `set_target/1` and `get_target/0` already exist on
+  `Eclipse.Plugins.Core.Target` (lib/eclipse/plugins/core/target.ex).
+  Plugins wanting to retarget programmatically should call
+  `Eclipse.Plugins.Core.Target.set_target/1` directly — no BT.Loop
+  involvement needed. Backlog item is to ensure this is surfaced in
+  developer-facing docs so plugin authors don't reach for GMCP or Loop
+  internals. Surfaced during Phase 9 UAT (2026-06-09).
+
 - **Inject API: support batched/combined segments.** Surfaced from
   PR 19 review on `lib/eclipse/plugins/ping.ex` (the `on_ping` handler).
   `Eclipse.ConnectionHandler.inject/2` takes a single `%Segment{}`
