@@ -1,6 +1,6 @@
 # Project: Eclipse
 
-**Last updated:** 2026-06-09 after v1.0 milestone
+**Last updated:** 2026-06-10 after v2.0 milestone kickoff
 
 ## What This Is
 
@@ -9,6 +9,20 @@ A production-quality Elixir/OTP MUD proxy that sits between a telnet client (Mud
 ## Core Value
 
 A reliable, extensible proxy with a plugin architecture that enables game automation — from simple state tracking to complex combat systems — without being limited by client-side performance or language constraints.
+
+## Current Milestone: v2.0 Developer Tooling
+
+**Goal:** Make Eclipse sessions observable, replayable, and easy to build plugins for — de-risking the v3.0 Aetolia work.
+
+**Target features:**
+- Log capture & replay (CMB-09..11): session recording, replay through the route engine, divergence detection; replay harness doubles as an ExUnit fixture
+- Hot-path & hardening: chunk-wise telnet text scanning, `__eclipse_config__/0` default injection, cross-kind `{owner, id}` collision detection, imperative-trigger restart warning, `process_server_events` crash containment, GMCP property tests
+- Telemetry: `:telemetry` instrumentation for parser throughput, middleware latency, BT tick duration, command-queue depth
+- Session inspector: debug tap exposing decoded segments, GMCP payloads, trigger matches, gag/replace decisions
+- In-band control channel: GMCP-only proxy commands (status, reload, trigger list) — reaffirms the v1.0 GMCP-only decision
+- Plugin author DX: real README, plugin author guide, `mix eclipse.gen.plugin` scaffold, `@spec` pass on the public surface
+
+**v3.0 Aetolian Implementation (next):** Aetolia StateProviders (balance/eq, vitals, afflictions, limb damage), full Aetolia plugin suite, `Core.Wrapper` node type, BT cooldown decorator, crash-safe state persistence, game data → Elixir conversion layer.
 
 ## Current State
 
@@ -43,13 +57,25 @@ A reliable, extensible proxy with a plugin architecture that enables game automa
 - ✓ CLI-01..03 — Transport behaviour, lifecycle, inject/2 — v1.0
 - ✓ PER-01..04 — Latency, crash isolation, lock-free ETS — v1.0
 
-### Active (next milestones)
+### Active (v2.0 Developer Tooling)
 
-- [ ] CMB-09: Combat session recording — Milestone 2
-- [ ] CMB-10: Log replay through route engine — Milestone 2
-- [ ] CMB-11: Divergence detection — Milestone 2
-- [ ] Aetolia state tracking (balance/eq, vitals, afflictions, limb damage) — Milestone 3
-- [ ] Full Aetolia plugin suite — Milestone 3
+- [ ] CMB-09: Combat session recording
+- [ ] CMB-10: Log replay through route engine
+- [ ] CMB-11: Divergence detection
+- [ ] Hot-path parser fix + footgun hardening (chunk-wise scanning, config default, ID collision detection, restart warning, crash containment, GMCP property tests)
+- [ ] Telemetry instrumentation + latency stats
+- [ ] Session inspector / debug tap
+- [ ] GMCP control channel (status, reload, trigger list)
+- [ ] Plugin author DX (README, author guide, scaffold generator, @spec pass)
+
+### Deferred (v3.0 Aetolian Implementation)
+
+- [ ] Aetolia state tracking (balance/eq, vitals, afflictions, limb damage)
+- [ ] Full Aetolia plugin suite
+- [ ] `Eclipse.Plugins.Core.Wrapper` node type (deferred from Phase 9)
+- [ ] BT cooldown/rate-limit decorator node
+- [ ] Crash-safe plugin state persistence
+- [ ] Game data → Elixir conversion layer
 
 ### Out of Scope
 
@@ -71,3 +97,22 @@ A reliable, extensible proxy with a plugin architecture that enables game automa
 | BT Loop as plain GenServer | ✓ Good | Avoids hot-reload conflicts with PluginManager |
 | Phase 9 = SDK only | ✓ Good | Eclipse ships contracts; Aetolia state tracking belongs in game-specific Milestone 3 |
 | toml_elixir v3.1.0 | ✓ Good | OTP 28 compatible, zero transitive deps |
+| GMCP-only reaffirmed for v2.0 control channel | — | Status/reload/trigger commands ship as GMCP packages; no text-prefix interface |
+| JSON/TOML BT definitions stay out of scope | — | Reaffirmed at v2.0 kickoff; oc_* Route DSL + hot reload covers data-driven needs |
+
+## Evolution
+
+This document evolves at phase transitions and milestone boundaries.
+
+**After each phase transition** (via `/gsd-transition`):
+1. Requirements invalidated? → Move to Out of Scope with reason
+2. Requirements validated? → Move to Validated with phase reference
+3. New requirements emerged? → Add to Active
+4. Decisions to log? → Add to Key Decisions
+5. "What This Is" still accurate? → Update if drifted
+
+**After each milestone** (via `/gsd-complete-milestone`):
+1. Full review of all sections
+2. Core Value check — still the right priority?
+3. Audit Out of Scope — reasons still valid?
+4. Update Context with current state
