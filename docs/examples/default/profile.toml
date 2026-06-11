@@ -1,0 +1,12 @@
+# Example Eclipse profile.
+# Copy this directory to ~/.config/eclipse/profiles/<name>/ and edit as needed.
+
+listen_port = 7777
+
+[server]
+host = "your-mud.example.com"
+port = 23
+
+[plugins]
+# List plugin module names to autoload on proxy start.
+autoload = []
