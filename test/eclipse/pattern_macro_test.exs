@@ -679,7 +679,7 @@ defmodule Eclipse.PatternMacroTest do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnLengthN do
         use Eclipse.Plugin, name: :cancel_on_length_n, deps: []
-        cancel_on {:line, ~r/^stop$/}
+        oc_cancel_on {:line, ~r/^stop$/}
         oc_match {:line, ~r/^a$/}
         oc_then {:line, ~r/^b$/}
         def on_ab(_, _, _, state), do: {:ok, state}
@@ -693,7 +693,7 @@ defmodule Eclipse.PatternMacroTest do
     end
 
     test "cancel_on with spec-opts (arity-2 form) raises CompileError (SPEC Req. 1 / SPEC-AC line 325)" do
-      # `cancel_on {:line, ~r/.../, as: :stop}` is parsed by the macro as
+      # `oc_cancel_on {:line, ~r/.../, as: :stop}` is parsed by the macro as
       # arity-1 with a 3-tuple SPEC. The 3-tuple SPEC carries spec-opts
       # (`as: :stop`) which are forbidden on cancel_on — the spec-opt
       # whitelist used by cancel_on rejects EVERY key (cancel_on takes no
@@ -704,34 +704,38 @@ defmodule Eclipse.PatternMacroTest do
       # at __before_compile__/1 time when the 3-tuple form is seen — OR the
       # arity-2/arity-3 `cancel_on` macro heads raise at write time. Either
       # surface produces a CompileError; the test matches either.
-      assert_raise CompileError, ~r/cancel_on takes no spec-opts|cancel_on.*spec-opts/, fn ->
-        Code.eval_string("""
-        defmodule Eclipse.TestPlugin.CancelOnSpecOpts do
-          use Eclipse.Plugin, name: :cancel_on_spec_opts, deps: []
-          cancel_on {:line, ~r/^stop$/}, :extra
-          oc_match {:line, ~r/^a$/}
-          oc_then {:line, ~r/^b$/}
-          def on_ab(_, _, _, state), do: {:ok, state}
-        end
-        """)
-      end
+      assert_raise CompileError,
+                   ~r/oc_cancel_on takes no spec-opts|oc_cancel_on.*spec-opts/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.CancelOnSpecOpts do
+                       use Eclipse.Plugin, name: :cancel_on_spec_opts, deps: []
+                       oc_cancel_on {:line, ~r/^stop$/}, :extra
+                       oc_match {:line, ~r/^a$/}
+                       oc_then {:line, ~r/^b$/}
+                       def on_ab(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
     after
       :code.purge(Eclipse.TestPlugin.CancelOnSpecOpts)
       :code.delete(Eclipse.TestPlugin.CancelOnSpecOpts)
     end
 
     test "cancel_on arity-3 form raises CompileError" do
-      assert_raise CompileError, ~r/cancel_on takes no spec-opts|cancel_on.*spec-opts/, fn ->
-        Code.eval_string("""
-        defmodule Eclipse.TestPlugin.CancelOnArity3 do
-          use Eclipse.Plugin, name: :cancel_on_arity3, deps: []
-          cancel_on {:line, ~r/^stop$/}, :extra, :flag
-          oc_match {:line, ~r/^a$/}
-          oc_then {:line, ~r/^b$/}
-          def on_ab(_, _, _, state), do: {:ok, state}
-        end
-        """)
-      end
+      assert_raise CompileError,
+                   ~r/oc_cancel_on takes no spec-opts|oc_cancel_on.*spec-opts/,
+                   fn ->
+                     Code.eval_string("""
+                     defmodule Eclipse.TestPlugin.CancelOnArity3 do
+                       use Eclipse.Plugin, name: :cancel_on_arity3, deps: []
+                       oc_cancel_on {:line, ~r/^stop$/}, :extra, :flag
+                       oc_match {:line, ~r/^a$/}
+                       oc_then {:line, ~r/^b$/}
+                       def on_ab(_, _, _, state), do: {:ok, state}
+                     end
+                     """)
+                   end
     after
       :code.purge(Eclipse.TestPlugin.CancelOnArity3)
       :code.delete(Eclipse.TestPlugin.CancelOnArity3)
@@ -741,7 +745,7 @@ defmodule Eclipse.PatternMacroTest do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnSkeleton do
         use Eclipse.Plugin, name: :cancel_on_skeleton, deps: []
-        cancel_on {:line, ~r/^stop$/}
+        oc_cancel_on {:line, ~r/^stop$/}
         oc_match {:line, ~r/^a$/}
         oc_then {:line, ~r/^b$/}
         def on_ab(_, _, _, state), do: {:ok, state}
@@ -766,8 +770,8 @@ defmodule Eclipse.PatternMacroTest do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnTwoLines do
         use Eclipse.Plugin, name: :cancel_on_two_lines, deps: []
-        cancel_on {:line, ~r/^stop$/}
-        cancel_on {:line, ~r/^abort$/}
+        oc_cancel_on {:line, ~r/^stop$/}
+        oc_cancel_on {:line, ~r/^abort$/}
         oc_match {:line, ~r/^a$/}
         oc_then {:line, ~r/^b$/}
         def on_ab(_, _, _, state), do: {:ok, state}
@@ -799,7 +803,7 @@ defmodule Eclipse.PatternMacroTest do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnPromptSource do
         use Eclipse.Plugin, name: :cancel_on_prompt_source, deps: []
-        cancel_on {:prompt, ~r/^> $/}
+        oc_cancel_on {:prompt, ~r/^> $/}
         oc_match {:line, ~r/^a$/}
         oc_then {:line, ~r/^b$/}
         def on_ab(_, _, _, state), do: {:ok, state}
@@ -831,7 +835,7 @@ defmodule Eclipse.PatternMacroTest do
       Code.eval_string("""
       defmodule Eclipse.TestPlugin.CancelOnGmcpSource do
         use Eclipse.Plugin, name: :cancel_on_gmcp_source, deps: []
-        cancel_on {:gmcp, "Comm.Channel.Text"}
+        oc_cancel_on {:gmcp, "Comm.Channel.Text"}
         oc_match {:line, ~r/^a$/}
         oc_then {:line, ~r/^b$/}
         def on_ab(_, _, _, state), do: {:ok, state}
@@ -856,11 +860,11 @@ defmodule Eclipse.PatternMacroTest do
     end
 
     test "cancel_on on a length-1 chain raises CompileError (SPEC Req. 2 / SPEC-AC line 324)" do
-      assert_raise CompileError, ~r/cancel_on requires length-N chain/, fn ->
+      assert_raise CompileError, ~r/oc_cancel_on requires length-N chain/, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.CancelOnLength1 do
           use Eclipse.Plugin, name: :cancel_on_length1, deps: []
-          cancel_on {:line, ~r/^stop$/}
+          oc_cancel_on {:line, ~r/^stop$/}
           oc_match {:line, ~r/^a$/}
           def on_a(_, _, _, state), do: {:ok, state}
         end

@@ -57,7 +57,7 @@ defmodule Eclipse.Chain do
                           cancel patterns. Default `[]` (no cancel patterns). An empty
                           list means the chain only completes on terminator-step match
                           or `reset_on_prompt` flush. Multiple entries OR together
-                          (any match cancels the cursor). cancel_on requires a
+                          (any match cancels the cursor). oc_cancel_on requires a
                           length-N chain — declaring it on a length-1 chain raises
                           `CompileError` at validate_chain!/2.
     * `:timeout`        — total chain timeout in ms (SPEC Req. 6) or `nil`.

@@ -282,15 +282,15 @@ defmodule Eclipse.PluginTest do
       :code.delete(Eclipse.TestPlugin.BadGmcpRegex)
     end
 
-    test "orphan cancel_on (no oc_match chain on the same def) raises CompileError" do
-      # cancel_on is chain-level metadata; it must attach to at least one
+    test "orphan oc_cancel_on (no oc_match chain on the same def) raises CompileError" do
+      # oc_cancel_on is chain-level metadata; it must attach to at least one
       # oc_match chain on the same def. Without this guard the entries would be
       # silently dropped at compile time.
-      assert_raise CompileError, ~r/cancel_on.*no `oc_match` chain root/s, fn ->
+      assert_raise CompileError, ~r/oc_cancel_on.*no `oc_match` chain root/s, fn ->
         Code.eval_string("""
         defmodule Eclipse.TestPlugin.OrphanCancelOn do
           use Eclipse.Plugin, name: :orphan_cancel_on, deps: []
-          cancel_on {:line, ~r/^You stop\\.$/}
+          oc_cancel_on {:line, ~r/^You stop\\.$/}
           def on_nothing(_, _, _, state), do: {:ok, state}
         end
         """)

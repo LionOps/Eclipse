@@ -282,8 +282,8 @@ defmodule Eclipse.Plugin do
   # Single-source error phrases. Each anchor is matched by ≥1 test regex in
   # pattern_macro_test.exs; keep all raise sites referencing these attributes
   # so a future rewording propagates atomically.
-  @cancel_on_length_n_required_phrase "cancel_on requires length-N chain"
-  @cancel_on_spec_opts_forbidden_phrase "cancel_on takes no spec-opts; effects belong on a separate length-1 chain"
+  @cancel_on_length_n_required_phrase "oc_cancel_on requires length-N chain"
+  @cancel_on_spec_opts_forbidden_phrase "oc_cancel_on takes no spec-opts; effects belong on a separate length-1 chain"
   # NOTE: stored without backticks around `timeout:` / `idle_timeout:` to keep
   # the test regex anchor simple (~r/timeout: requires length-N chain/).
   @timeout_length_n_required_phrase "timeout: requires length-N chain"
@@ -546,29 +546,29 @@ defmodule Eclipse.Plugin do
   # :eclipse_then_maybe. cancel_on declarations attach to the nearest-below
   # def's chain as chain-level metadata (NOT as in-chain steps). cancel_on is
   # FORBIDDEN on length-1 chains (SPEC Req. 2) — validate_chain!/2 enforces this
-  # at compile time. spec-opts are FORBIDDEN on cancel_on (SPEC Req. 1) —
+  # at compile time. spec-opts are FORBIDDEN on oc_cancel_on (SPEC Req. 1) —
   # declaring them is unambiguous user error, so the arity-2/arity-3 forms
   # always raise CompileError.
 
   @doc """
   Declare a chain-level cancel pattern. The cursor is cancelled if any
-  cancel_on pattern matches a frame between cursor-write and terminator
-  match. cancel_on inherits direction from the chain root and accepts
+  oc_cancel_on pattern matches a frame between cursor-write and terminator
+  match. oc_cancel_on inherits direction from the chain root and accepts
   NO positional flags or spec-opts.
 
-  cancel_on requires a length-N (multi-step) chain — declaring it on a
-  length-1 chain raises `CompileError`. Multiple cancel_on lines on the
+  oc_cancel_on requires a length-N (multi-step) chain — declaring it on a
+  length-1 chain raises `CompileError`. Multiple oc_cancel_on lines on the
   same chain compose as OR (any match cancels).
 
   Spec-opts (`as:`, `reset_on_prompt:`, etc.) belong on the chain's root
   `oc_match` or on a separate length-1 chain for cancel-line side
-  effects — `cancel_on` itself takes only `{source, pattern}`.
+  effects — `oc_cancel_on` itself takes only `{source, pattern}`.
   """
-  defmacro cancel_on(spec) do
+  defmacro oc_cancel_on(spec) do
     emit_decorator(:eclipse_cancel_on, spec, [], __CALLER__.line)
   end
 
-  defmacro cancel_on(_spec, _flag_or_opts) do
+  defmacro oc_cancel_on(_spec, _flag_or_opts) do
     raise CompileError,
       file: __CALLER__.file,
       line: __CALLER__.line,
@@ -577,7 +577,7 @@ defmodule Eclipse.Plugin do
           "for cancel-line side-effects"
   end
 
-  defmacro cancel_on(_spec, _flag, _value) do
+  defmacro oc_cancel_on(_spec, _flag, _value) do
     raise CompileError,
       file: __CALLER__.file,
       line: __CALLER__.line,
@@ -1224,12 +1224,12 @@ defmodule Eclipse.Plugin do
           oc_then: 3,
           oc_then_maybe: 1,
           oc_then_maybe: 2,
-          # cancel_on chain-level metadata decorator. Arities 2 and 3 are
+          # oc_cancel_on chain-level metadata decorator. Arities 2 and 3 are
           # importable so user typos hit the friendly CompileError path
-          # ("cancel_on takes no spec-opts") instead of "no such import".
-          cancel_on: 1,
-          cancel_on: 2,
-          cancel_on: 3,
+          # ("oc_cancel_on takes no spec-opts") instead of "no such import".
+          oc_cancel_on: 1,
+          oc_cancel_on: 2,
+          oc_cancel_on: 3,
           # oc_on_cancelled / oc_on_cancelled_default decorators. Arities 2 and
           # 3 are importable so user typos hit the friendly CompileError stubs
           # instead of "no such import".
@@ -1638,8 +1638,8 @@ defmodule Eclipse.Plugin do
         file: env.file,
         line: env.line,
         description:
-          "`cancel_on` declared above #{inspect(orphan_defs)} but no `oc_match` chain root " <>
-            "is attached to that def in #{inspect(env.module)}. `cancel_on` is chain-level " <>
+          "`oc_cancel_on` declared above #{inspect(orphan_defs)} but no `oc_match` chain root " <>
+            "is attached to that def in #{inspect(env.module)}. `oc_cancel_on` is chain-level " <>
             "metadata and requires at least one `oc_match` on the same def to bind to."
     end
 
@@ -2394,7 +2394,7 @@ defmodule Eclipse.Plugin do
   defp cancel_on_entry!(other) do
     raise CompileError,
       description:
-        "cancel_on expects {source, pattern} where source is :line | :prompt | :gmcp; " <>
+        "oc_cancel_on expects {source, pattern} where source is :line | :prompt | :gmcp; " <>
           "got #{inspect(other)}"
   end
 
@@ -3072,7 +3072,7 @@ defmodule Eclipse.Plugin do
         line: env.line,
         description:
           "#{@cancel_on_length_n_required_phrase}: chain #{inspect(chain.def_name)} " <>
-            "has a cancel_on decorator but only one step. Add an `oc_then` step to " <>
+            "has an oc_cancel_on decorator but only one step. Add an `oc_then` step to " <>
             "materialize a cursor, or declare a separate length-1 chain on the cancel " <>
             "line if only side-effects are needed."
     end

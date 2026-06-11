@@ -15,7 +15,7 @@ Mudlet ──telnet──▶ Eclipse (localhost) ──telnet/MCCP2/GMCP──�
 
 - **Full telnet stack** — option negotiation, MCCP2 decompression (including mid-packet activation), GMCP parse/forward, EOR/GA prompt detection, ANSI handling
 - **Plugin framework** — OTP-supervised plugins with crash isolation, dependency ordering, TOML profiles, ETS shared state, and file-watching hot reload
-- **Trigger & chain DSL** — `oc_match` / `oc_then` / `oc_then_maybe` decorators for regex line triggers, GMCP triggers, aliases, and multi-line chains with cancellation (`cancel_on`), absolute/idle timeouts, enable/disable toggles, and one-shot effects (`:gag_once`, `:replace_once`)
+- **Trigger & chain DSL** — `oc_match` / `oc_then` / `oc_then_maybe` decorators for regex line triggers, GMCP triggers, aliases, and multi-line chains with cancellation (`oc_cancel_on`), absolute/idle timeouts, enable/disable toggles, and one-shot effects (`:gag_once`, `:replace_once`)
 - **Events & timers** — Registry-based PubSub with framework lifecycle topics (`:eclipse_*`), a Timers GenServer (`after/2`, `every/2`), and a prompt evaluation loop
 - **Command queuing** — echo-sentinel CommandQueue tracking 14 queue types through a SENDING→WAITING→READY FSM with completion events
 - **Behavior tree SDK** — pure, gas-limited tick engine with 10 node types, a `use Eclipse.BT.Route` DSL for writing routes in Elixir, and a prompt-driven `Eclipse.BT.Loop` with runtime overrides
@@ -87,8 +87,8 @@ defmodule MyPlugins.Vortex do
 
   oc_match({:line, ~r/^You begin channeling Vortex\.$/, reset_on_prompt: false, idle_timeout: 60_000})
   oc_then({:line, ~r/^Your channel of Vortex completes\.$/})
-  cancel_on({:line, ~r/^You stop\.$/})
-  cancel_on({:line, ~r/^You are interrupted\.$/})
+  oc_cancel_on({:line, ~r/^You stop\.$/})
+  oc_cancel_on({:line, ~r/^You are interrupted\.$/})
   oc_on_cancelled do
     :cancel_on    -> Map.put(state, :interrupted_at, System.monotonic_time())
     :idle_timeout -> state

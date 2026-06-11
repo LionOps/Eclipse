@@ -517,7 +517,7 @@ defmodule Eclipse.TestPlugin.ChainCancelOn do
 
   * `eclipse_init(target: pid)` stores the target pid in state so tests
     can `assert_receive` on observed cancellations / handler fires.
-  * Two `cancel_on {:line, ...}` declarations compose as OR (SPEC Req. 1).
+  * Two `oc_cancel_on {:line, ...}` declarations compose as OR (SPEC Req. 1).
   * The chain spans two `:line`-rooted steps with `reset_on_prompt: false`
     so the cursor genuinely lives across events (canonical long-running-
     chain shape). `idle_timeout: 60_000` is required because
@@ -538,8 +538,8 @@ defmodule Eclipse.TestPlugin.ChainCancelOn do
   """
   use Eclipse.Plugin, name: :test_plugin_chain_cancel_on, deps: []
 
-  cancel_on({:line, ~r/^You stop\.$/})
-  cancel_on({:line, ~r/^You are interrupted\.$/})
+  oc_cancel_on({:line, ~r/^You stop\.$/})
+  oc_cancel_on({:line, ~r/^You are interrupted\.$/})
 
   oc_match(
     {:line, ~r/^You begin channeling Vortex\.$/, reset_on_prompt: false, idle_timeout: 60_000}

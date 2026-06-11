@@ -166,7 +166,7 @@ defmodule Eclipse.ChainDispatcherTest do
   end
 
   # cancel_on entry constructor for tests. Mirrors the compile-time shape
-  # emitted by Eclipse.Plugin's cancel_on/1 macro:
+  # emitted by Eclipse.Plugin's oc_cancel_on/1 macro:
   # `%{source: source, pattern: pattern, modifiers: %{}}`. Used in the
   # cancel_on integration tests below.
   defp cancel_entry(source, pattern)
